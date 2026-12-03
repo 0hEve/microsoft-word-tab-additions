@@ -6,6 +6,17 @@ import { buildExportDocx, findSdts } from "./docx.js";
 
 export async function runSelfTest(api) {
   const log = [];
+  const trace = [];
+  const rlog = (m) => {
+    trace.push(String(m).slice(0, 400));
+    try {
+      Office.context.document.settings.set("wta.debug", trace.join("\n"));
+      Office.context.document.settings.saveAsync(() => {});
+    } catch (e) {
+      /* ignore */
+    }
+  };
+  rlog("selftest start");
   const dump = () =>
     Word.run(async (c) => {
       const o = c.document.body.getOoxml();
@@ -24,14 +35,17 @@ export async function runSelfTest(api) {
       return marks.sort((a, b) => a.at - b.at).map((x) => x.s).join(" ");
     });
   const step = async (name, fn) => {
+    rlog("step " + name);
     try {
       const r = await fn();
       let d = "";
       try { d = await dump(); } catch (e) { d = "dump failed " + e.message; }
       log.push({ name, ok: true, r, d });
+      rlog(" ok " + JSON.stringify(r) + " :: " + d);
       return r;
     } catch (e) {
       log.push({ name, ok: false, err: String((e && e.message) || e) });
+      rlog(" ERR " + ((e && e.message) || e) + " " + JSON.stringify((e && e.debugInfo) || {}).slice(0, 300));
       return null;
     }
   };
