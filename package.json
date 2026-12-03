@@ -13,6 +13,7 @@
   },
   "devDependencies": {
     "@types/office-js": "^1.0.618",
-    "jszip": "^3.10.2"
+    "jszip": "^3.10.2",
+    "playwright-core": "^1.57.0"
   }
 }
