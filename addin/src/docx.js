@@ -1,7 +1,8 @@
 // Turns a full .docx (as produced by Word) into an export:
-//  - "all":  every tab, each starting with its title page, no hidden tab markers left behind
+//  - "all":  every tab, each starting with its title page, no tab markers left behind
 //  - a tab id: only that tab's content, no title page
 // Works on the raw document.xml text, so it runs in the browser and in Node tests.
+
 
 export const TAB_PREFIX = "wta:tab:";
 export const DIV_PREFIX = "wta:div:";
@@ -70,12 +71,13 @@ export function rewriteDocumentXml(xml, which) {
     result += xml.slice(pos, o.start);
     pos = o.end;
     let keep = "";
+    const content = o.content;
     if (which === "all") {
       // Title pages only make sense when there is more than one tab.
-      if (o.kind === "tab") keep = stripVanish(o.content);
+      if (o.kind === "tab") keep = stripVanish(content);
       else if (tabCount > 1) keep = stripVanish(o.content);
     } else if (o.kind === "tab" && o.id === which) {
-      keep = stripVanish(o.content);
+      keep = stripVanish(content);
     }
     result += keep;
   }
@@ -83,11 +85,36 @@ export function rewriteDocumentXml(xml, which) {
   return result;
 }
 
-/** Remove the add-in's own task pane / settings parts so exports are plain documents. */
+/**
+ * Remove the add-in's own parts so exports are plain documents: the task pane /
+ * settings parts, and the custom XML parts that hold the tab list and stored tabs.
+ */
 export async function cleanPackage(zip) {
   const names = Object.keys(zip.files);
   for (const n of names) {
     if (/^word\/webextensions\//i.test(n)) zip.remove(n);
+  }
+  const ours = [];
+  for (const n of names) {
+    const m = n.match(/^customXml\/item(\d+)\.xml$/i);
+    if (!m) continue;
+    const head = (await zip.file(n).async("string")).slice(0, 400);
+    if (/urn:wordtabadditions:/.test(head)) ours.push(m[1]);
+  }
+  for (const i of ours) {
+    zip.remove(`customXml/item${i}.xml`);
+    zip.remove(`customXml/itemProps${i}.xml`);
+    zip.remove(`customXml/_rels/item${i}.xml.rels`);
+  }
+  if (ours.length) {
+    const re = new RegExp(`<Relationship\\b[^>]*Target="[^"]*customXml/item(${ours.join("|")})\\.xml"[^>]*/>`, "gi");
+    const f = zip.file("word/_rels/document.xml.rels");
+    if (f) zip.file("word/_rels/document.xml.rels", (await f.async("string")).replace(re, ""));
+    const ct = zip.file("[Content_Types].xml");
+    if (ct) {
+      const re2 = new RegExp(`<Override\\b[^>]*PartName="/customXml/itemProps(${ours.join("|")})\\.xml"[^>]*/>`, "gi");
+      zip.file("[Content_Types].xml", (await ct.async("string")).replace(re2, ""));
+    }
   }
   for (const relsPath of ["_rels/.rels", "word/_rels/document.xml.rels"]) {
     const f = zip.file(relsPath);

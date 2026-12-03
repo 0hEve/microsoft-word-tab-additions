@@ -431,6 +431,9 @@ export function startApp(api, { root = document.getElementById("app"), platform 
   // Follow the cursor in "Show all tabs" mode, and notice edits made in Word.
   let pollTimer;
   api.onSelectionChanged?.(() => {
+    // Straight away (no wait): keep the cursor/selection inside the tab that is showing.
+    // Not queued behind other panel work: it has to beat the next key press.
+    if (!drag && !state.renamingId && api.keepSelection) api.keepSelection();
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => {
       if (drag || state.renamingId || openMenu) return;

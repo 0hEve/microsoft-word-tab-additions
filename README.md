@@ -58,9 +58,8 @@ The helper checks for a new version **once a day** and installs it by itself. Yo
 
 All your tabs live in **one ordinary .docx file**. There are no extra files.
 
-- Each tab is a section of the document. In front of each tab sits a title page with the tab's name.
-- **While the Tabs panel is open**, the other tabs are hidden on screen, using Word's own *hidden text* setting. Nothing is moved or deleted.
-- **When you close the panel**, the whole document appears again: every tab, each starting with its title page. That is also what AutoSave saves from then on.
+- **While the Tabs panel is open**, only the tab you're in is on the page. The other tabs are kept inside the same .docx, out of the page, and come back when you open them. So select all, Delete, find & replace, word count and page count only touch the tab you're in.
+- **When you close the panel**, the whole document appears again: every tab, each starting with a title page with its name. That is also what AutoSave saves from then on.
 - When you open the panel again (or reopen the document), you're back on the tab you were using.
 
 ![All tabs: each tab starts with a page showing its name](docs/images/export-all-pages.png)
@@ -70,7 +69,7 @@ All your tabs live in **one ordinary .docx file**. There are no extra files.
 <details>
 <summary>Why "close the panel" and not automatic?</summary>
 
-Word has no way for an add-in to hide text only on screen. Whatever is hidden is also hidden in the saved file. So while you work in one tab, the other tabs are saved as hidden text. They're still there, and you can see them by turning on **Show formatting marks** (¶). Closing the panel is the moment the add-in can make everything visible again.
+Word has no way for an add-in to show a tab only on screen. While you work in one tab, the other tabs are saved in the file too, but off the page, where only the add-in can see them. Closing the panel is the moment the add-in can put everything back on the page.
 </details>
 
 ## Exporting
@@ -86,7 +85,6 @@ Microsoft doesn't let add-ins on a Mac save files straight to your Downloads fol
 - If you open a document that has no tabs yet, the whole document becomes **Tab 1**.
 - After clicking in the panel, click into the page to keep typing.
 - Keyboard in the panel: use ↑/↓ to move between tabs, Enter to open one, F2 to rename, and Option + ↑/↓ to move a tab.
-- If you formatted some of your own text as hidden, switching tabs makes it visible again.
 
 ## Uninstall
 
@@ -107,14 +105,14 @@ This removes the helper, the certificate and the add-in. Your documents stay as 
 | `addin/` | The panel (plain HTML, CSS and JavaScript, no build step). |
 | `addin/src/app.js` | Panel behaviour: list, menus, rename, drag and drop. |
 | `addin/src/backend.js` | Connects the panel to Word: views, settings, exports. |
-| `addin/src/word.js` | Reads and changes the document: tabs, title pages, hiding. |
+| `addin/src/word.js` | Reads and changes the document: tabs, title pages, stored tabs. |
 | `addin/src/docx.js` | Builds exported .docx files from the document's XML. |
 | `addin/src/selftest.js` | Runs every action inside real Word (developer check). |
 | `helper/` | The local helper (Go): https server on `localhost:47913`, certificate, Office.js cache, daily updates. |
 | `manifest.xml` | Tells Word the add-in's name, ribbon button and address. |
 | `install.sh`, `uninstall.sh` | Installers. |
 
-**How a tab is stored:** each tab is a block content control tagged `wta:tab:<id>`, with the tab name as its title. The title page in front of it is a content control tagged `wta:div:<id>:f|n` (`f` = first tab, which gets no page break in front). The page breaks are runs inside the title-page paragraph, because Word skips hidden page-break runs but still applies a hidden "page break before" setting. The add-in uses Word's shared runtime, so it notices when the panel closes and shows the whole document.
+**How a tab is stored:** on the page, each tab is a block content control tagged `wta:tab:<id>`, with the tab name as its title. With every tab on the page, a title page sits in front of each one: a content control tagged `wta:div:<id>:f|n` (`f` = first tab, which gets no page break in front). While one tab is showing, every other tab is kept as Word's own OOXML in a custom XML part (namespace `urn:wordtabadditions:tab:1`), and the tab list (order, names, which part holds which tab) is a custom XML part too (`urn:wordtabadditions:index:1`). A tab leaves the page only after its copy is stored, and a copy is deleted only after the tab is back. The add-in uses Word's shared runtime, so it notices when the panel closes and puts every tab back on the page.
 
 ```bash
 npm install
