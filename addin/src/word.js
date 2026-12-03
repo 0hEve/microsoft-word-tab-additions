@@ -82,8 +82,17 @@ function deleteCc(cc) {
   cc.delete(false);
 }
 
+// Word merges inserted XML into the paragraph it lands next to, so we always
+// insert an empty paragraph first and then replace exactly that paragraph.
+// (Tested in Word for Mac: this keeps every tab and title page as whole paragraphs.)
+function emptyParagraphNextTo(cc, where) {
+  const p = cc.insertParagraph("", where);
+  p.styleBuiltIn = "Normal";
+  return p;
+}
+
 function insertDividerBefore(tabCc, id, name, first) {
-  tabCc.getRange("Whole").insertOoxml(pkg(dividerSdt(id, name, first)), "Before");
+  emptyParagraphNextTo(tabCc, "Before").insertOoxml(pkg(dividerSdt(id, name, first)), "Replace");
 }
 
 /**
@@ -187,10 +196,13 @@ export async function addTab(context, name) {
   const s = await readTabs(context);
   const last = s.tabs[s.tabs.length - 1];
   const id = newId();
-  const xml = pkg(dividerSdt(id, name, false) + contentSdt(id, name));
-  last.cc.getRange("Whole").insertOoxml(xml, "After");
+  const p = emptyParagraphNextTo(last.cc, "After");
+  const cc = p.insertContentControl();
+  cc.tag = TAB_PREFIX + id;
+  cc.title = name;
+  cc.appearance = "Hidden";
   await context.sync();
-  return id;
+  return id; // its title page is added by ensureStructure
 }
 
 export async function renameTab(context, id, name) {
@@ -202,20 +214,13 @@ export async function renameTab(context, id, name) {
   await ensureStructure(context, { renames: { [id]: name } });
 }
 
-// Inserts a copy of a tab next to `anchor` and makes sure the copy carries the
-// tab marker (some Word versions drop it when copying), returning nothing.
-async function insertCopy(context, anchor, where, ooxml, id, name) {
-  const r = anchor.insertOoxml(ooxml, where);
-  r.load("isEmpty");
+// Inserts a copy of a tab next to another control. Returns true only if the
+// copy really arrived with its tab marker; callers never delete anything otherwise.
+async function insertCopy(context, anchorCc, where, ooxml, id) {
+  emptyParagraphNextTo(anchorCc, where).insertOoxml(ooxml, "Replace");
   await context.sync();
   const after = await readTabs(context);
-  const copies = after.tabs.filter((x) => x.id === id);
-  if (copies.length >= 2) return;
-  const cc = r.insertContentControl();
-  cc.tag = TAB_PREFIX + id;
-  cc.title = name;
-  cc.appearance = "Hidden";
-  await context.sync();
+  return after.tabs.filter((x) => x.id === id).length >= 2;
 }
 
 export async function duplicateTab(context, id, name) {
@@ -224,7 +229,7 @@ export async function duplicateTab(context, id, name) {
   if (!t) return null;
   const ox = t.cc.getRange("Whole").getOoxml();
   await context.sync();
-  await insertCopy(context, t.cc.getRange("Whole"), "After", ox.value, id, t.name);
+  if (!(await insertCopy(context, t.cc, "After", ox.value, id))) throw new Error("Word could not copy this tab.");
   // The copy is the second control with this id; give it its own id and name.
   const after = await readTabs(context);
   const copies = after.tabs.filter((x) => x.id === id);
@@ -256,13 +261,15 @@ export async function moveTab(context, id, toIndex) {
   const others = s.tabs.filter((x) => x.id !== id);
   const ox = t.cc.getRange("Whole").getOoxml();
   await context.sync();
+  let ok;
   if (toIndex >= others.length) {
-    await insertCopy(context, others[others.length - 1].cc.getRange("Whole"), "After", ox.value, id, t.name);
+    ok = await insertCopy(context, others[others.length - 1].cc, "After", ox.value, id);
   } else {
     const target = others[toIndex];
     const td = (s.dividers.get(target.id) || [])[0];
-    await insertCopy(context, (td ? td.cc : target.cc).getRange("Whole"), "Before", ox.value, id, t.name);
+    ok = await insertCopy(context, td ? td.cc : target.cc, "Before", ox.value, id);
   }
+  if (!ok) throw new Error("Word could not move this tab.");
   // Remove the original (these proxies still point at it) and its title page.
   (s.dividers.get(id) || []).forEach((d) => deleteCc(d.cc));
   deleteCc(t.cc);
@@ -295,33 +302,4 @@ export async function tabAtSelection(context) {
     await context.sync();
   }
   return null;
-}
-
-/** Deletes empty paragraphs that sit between tabs (left over after moving or deleting). */
-export async function tidyBetweenTabs(context) {
-  const paras = context.document.body.paragraphs;
-  paras.load("items/text,items/tableNestingLevel");
-  await context.sync();
-  const parents = paras.items.map((p) => {
-    const cc = p.parentContentControlOrNullObject;
-    cc.load("isNullObject");
-    return cc;
-  });
-  await context.sync();
-  const candidates = [];
-  paras.items.forEach((p, i) => {
-    const last = i === paras.items.length - 1;
-    if (!last && parents[i].isNullObject && p.text === "" && p.tableNestingLevel === 0) candidates.push(p);
-  });
-  if (!candidates.length) return;
-  const pics = candidates.map((p) => {
-    const c = p.inlinePictures;
-    c.load("items");
-    return c;
-  });
-  await context.sync();
-  candidates.forEach((p, i) => {
-    if (pics[i].items.length === 0) p.delete();
-  });
-  await context.sync();
 }

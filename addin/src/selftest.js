@@ -37,40 +37,53 @@ export async function runSelfTest(api) {
   };
   const names = (s) => s && s.tabs.map((t) => t.name).join("|");
   await new Promise((r) => setTimeout(r, 1500));
-  let s = await step("load", async () => names(await api.load()));
-  s = await step("add", async () => names(await api.add("Tab 2")));
-  const snap = await api.load();
+  const pdfPages = async () => {
+    const b = await api._getFile(Office.FileType.Pdf);
+    let str = "";
+    for (let i = 0; i < b.length; i += 0x8000) str += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+    return (str.match(/\/Type\s*\/Page[^s]/g) || []).length;
+  };
+  const byName = (snap, n) => snap.tabs.find((t) => t.name === n);
+  await step("load", async () => names(await api.load()));
+  await step("add", async () => names(await api.add("Tab 2")));
+  let snap = await api.load();
   const second = snap.tabs[1];
   await step("type", () =>
     Word.run(async (c) => {
-      const ccs = c.document.contentControls.getByTag("wta:tab:" + second.id);
-      ccs.load("items");
-      await c.sync();
-      ccs.items[0].insertText("Second tab text", "Start");
+      const cc = c.document.contentControls.getByTag("wta:tab:" + second.id).getFirst();
+      cc.insertText("Second tab text", "Start");
+      cc.insertParagraph("Second tab line two", "End");
       await c.sync();
       return "ok";
     })
   );
   await step("rename", async () => names(await api.rename(second.id, "Beta")));
   await step("duplicate", async () => names(await api.duplicate(second.id, "Copy of Beta")));
-  const s3 = await api.load();
-  await step("move", async () => names(await api.move(s3.tabs[2].id, 0)));
-  await step("delete", async () => {
-    const s4 = await api.load();
-    return names(await api.remove(s4.tabs.find((t) => t.name === "Copy of Beta").id));
-  });
+  snap = await api.load();
+  await step("move copy to top", async () => names(await api.move(byName(snap, "Copy of Beta").id, 0)));
+  snap = await api.load();
+  await step("move first to end", async () => names(await api.move(snap.tabs[0].id, 2)));
+  snap = await api.load();
+  await step("delete copy", async () => names(await api.remove(byName(snap, "Copy of Beta").id)));
+  snap = await api.load();
+  await step("select Tab 1", async () => (await api.select(byName(snap, "Tab 1").id)).activeId);
+  await step("pdf pages single (want 1)", pdfPages);
   await step("all", async () => (await api.setMode("all")).mode);
+  await step("pdf pages all (want 4)", pdfPages);
   await step("single", async () => (await api.setMode("single")).mode);
-  await step("select first", async () => {
-    const s5 = await api.load();
-    return (await api.select(s5.tabs[0].id)).activeId === s5.tabs[0].id;
-  });
-  await step("docx bytes", async () => {
+  await step("export docx all", async () => {
     const full = await api._getFile(Office.FileType.Compressed);
-    const out = await buildExportDocx(full, "all", JSZip);
-    return full.length + "/" + out.length;
+    const z = await JSZip.loadAsync(await buildExportDocx(full, "all", JSZip));
+    const x = await z.file("word/document.xml").async("string");
+    return [/First tab text/.test(x), /Second tab text/.test(x), /wta:/.test(x), /<w:vanish\/>/.test(x)].join(",") + " (want true,true,false,false)";
   });
-  await step("pdf bytes", async () => (await api._getFile(Office.FileType.Pdf)).length);
+  await step("export docx Beta", async () => {
+    const full = await api._getFile(Office.FileType.Compressed);
+    const z = await JSZip.loadAsync(await buildExportDocx(full, byName(snap, "Beta").id, JSZip));
+    const x = await z.file("word/document.xml").async("string");
+    return [/First tab text/.test(x), /Second tab text/.test(x), />Beta</.test(x)].join(",") + " (want false,true,false)";
+  });
+  await step("rename Tab 1 to Alpha", async () => names(await api.rename(byName(snap, "Tab 1").id, "Alpha")));
   await step("blob download api", async () => typeof URL.createObjectURL + "/" + ("download" in document.createElement("a")));
   await step("structure", () =>
     Word.run(async (c) => {

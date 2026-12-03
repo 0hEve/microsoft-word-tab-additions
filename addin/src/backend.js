@@ -125,7 +125,6 @@ export function createWordBackend() {
         const nid = await W.duplicateTab(c, id, name);
         if (nid) view.activeId = nid;
         const s = await sync(c);
-        await W.tidyBetweenTabs(c);
         await W.goToTab(c, s, view.activeId);
       });
       await persist();
@@ -140,7 +139,6 @@ export function createWordBackend() {
           view.activeId = (rest[Math.min(idx, rest.length - 1)] || rest[0]).id;
         }
         const s = await sync(c);
-        await W.tidyBetweenTabs(c);
         await W.goToTab(c, s, view.activeId);
       });
       await persist();
@@ -150,7 +148,6 @@ export function createWordBackend() {
       await Word.run(async (c) => {
         await W.moveTab(c, id, toIndex);
         await sync(c);
-        await W.tidyBetweenTabs(c);
       });
       return snapshot();
     },
