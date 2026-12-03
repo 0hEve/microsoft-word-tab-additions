@@ -31,6 +31,8 @@ const PORT = 47914;
 const MANIFEST = path.join(ROOT, "scripts", "manifest.bench.xml");
 const ADDIN_ID = "6b1f0c2e-7d4a-4c1e-9a53-b3e2f0d1a7c4";
 const OUT = path.join(ROOT, ".bench");
+// Bump when what is measured changes, so old baselines are not compared with new numbers.
+const BENCH_VERSION = 2;
 const WEF = path.join(os.homedir(), "Library", "Containers", "com.microsoft.Word", "Data", "Documents", "wef");
 
 // ---- options -------------------------------------------------------------------------------
@@ -320,13 +322,13 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   const basePath = path.join(OUT, "baseline.json");
   const saved = fs.existsSync(basePath) ? JSON.parse(fs.readFileSync(basePath, "utf8")) : null;
-  const workload = (o) => JSON.stringify([o.tabs, o.paras, o.adds, o.selects, o.gapMs]);
-  const baseline = saved && workload(saved.options) === workload(opt) ? saved.metrics : null;
-  const record = { at: new Date().toISOString(), options: opt, metrics, runs };
+  const workload = (o, v) => JSON.stringify([v, o.tabs, o.paras, o.adds, o.selects, o.gapMs]);
+  const baseline = saved && workload(saved.options, saved.version) === workload(opt, BENCH_VERSION) ? saved.metrics : null;
+  const record = { version: BENCH_VERSION, at: new Date().toISOString(), options: opt, metrics, runs };
   fs.writeFileSync(path.join(OUT, "last.json"), JSON.stringify(record, null, 2));
   console.log("");
   printTable(metrics, baseline);
-  if (saved && !baseline) console.log("\n(Not compared: the baseline used a different --tabs/--paras/--adds/--selects/--gap.)");
+  if (saved && !baseline) console.log("\n(Not compared: the baseline was made with other options or an older version of this bench.)");
   const failed = runs.some((r) => !r.ok);
   if (failed) console.log("\nSome steps failed (see the errors above); the numbers are not reliable.");
   if (flag("baseline") && failed) console.log("Baseline not saved.");

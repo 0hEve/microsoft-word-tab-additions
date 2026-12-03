@@ -87,8 +87,11 @@ export async function runBench(_api, app) {
       const from = perf.count();
       const t = perf.now();
       await app.actions.select(target.id);
-      if (app.state.activeId !== target.id) result.errors.push(`select #${i + 1}: did not switch`);
-      result.select.push({ ms: round(perf.now() - t), tabs: tabs.length, spans: spansSince(from) });
+      const ms = perf.now() - t;
+      const spans = spansSince(from);
+      // The list switches before Word does; Word finished only if the step after it ran.
+      if (spans["select/persist"] == null || app.state.activeId !== target.id) result.errors.push(`select #${i + 1}: Word did not switch`);
+      result.select.push({ ms: round(ms), tabs: tabs.length, spans });
       await sleep(cfg.gapMs);
     }
   } catch (e) {
