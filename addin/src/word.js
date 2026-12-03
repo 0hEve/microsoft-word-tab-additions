@@ -1,0 +1,327 @@
+/* global Word, Office */
+// Everything that reads or changes the Word document lives here.
+//
+// How tabs are stored (all inside the one .docx):
+//   [title page of tab 1]  invisible content control, tag "wta:div:<id>:f"
+//   [content of tab 1]     invisible content control, tag "wta:tab:<id>", title = tab name
+//   [title page of tab 2]  tag "wta:div:<id>:n"
+//   [content of tab 2]     ...
+// Showing one tab = marking every other part as hidden text. Opened anywhere
+// without the add-in (and with "All tabs" on), it is one long document where
+// every tab starts with a page showing its name.
+
+import { TAB_PREFIX, DIV_PREFIX } from "./docx.js";
+
+export const newId = () => Math.random().toString(36).slice(2, 10);
+
+const NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const NS_W15 = "http://schemas.microsoft.com/office/word/2012/wordml";
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function pkg(bodyXml) {
+  return `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
+<pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>
+</pkg:xmlData></pkg:part>
+<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"><pkg:xmlData>
+<w:document xmlns:w="${NS_W}" xmlns:w15="${NS_W15}"><w:body>${bodyXml}</w:body></w:document>
+</pkg:xmlData></pkg:part></pkg:package>`;
+}
+
+// A title page. Page breaks are runs inside the paragraph (not "page break
+// before"), because Word ignores hidden page-break runs but not hidden
+// "page break before" settings. The first tab gets no leading break, so the
+// document does not start with a blank page.
+function dividerSdt(id, name, first) {
+  const br = `<w:r><w:br w:type="page"/></w:r>`;
+  return `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${DIV_PREFIX}${id}:${first ? "f" : "n"}"/><w:lock w:val="contentLocked"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent>` +
+    `<w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:ind w:left="0" w:firstLine="0"/><w:jc w:val="left"/></w:pPr>${first ? "" : br}` +
+    `<w:r><w:rPr><w:b w:val="0"/><w:i w:val="0"/><w:sz w:val="48"/><w:szCs w:val="48"/></w:rPr><w:t xml:space="preserve">${esc(name)}</w:t></w:r>${br}</w:p>` +
+    `</w:sdtContent></w:sdt>`;
+}
+
+function contentSdt(id, name) {
+  return `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${TAB_PREFIX}${id}"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>`;
+}
+
+/** Reads the tab structure. Returns tabs in document order plus loose dividers. */
+export async function readTabs(context) {
+  const ccs = context.document.body.contentControls;
+  ccs.load("items/tag,items/title");
+  await context.sync();
+  const tabs = [];
+  const dividers = new Map();
+  const order = []; // our controls in document order, for checking the layout
+  const seen = new Set();
+  for (const cc of ccs.items) {
+    const tag = cc.tag || "";
+    if (tag.startsWith(TAB_PREFIX)) {
+      let id = tag.slice(TAB_PREFIX.length);
+      const dup = seen.has(id);
+      seen.add(id);
+      const t = { id, name: cc.title || "Untitled tab", cc, dup };
+      tabs.push(t);
+      order.push({ kind: "tab", id, cc, t });
+    } else if (tag.startsWith(DIV_PREFIX)) {
+      const [id, variant] = tag.slice(DIV_PREFIX.length).split(":");
+      const d = { id, variant, cc, title: cc.title };
+      order.push({ kind: "div", id, cc, d });
+      if (!dividers.has(id)) dividers.set(id, []);
+      dividers.get(id).push(d);
+    }
+  }
+  return { tabs, dividers, order };
+}
+
+function deleteCc(cc) {
+  cc.cannotEdit = false;
+  cc.cannotDelete = false;
+  cc.delete(false);
+}
+
+function insertDividerBefore(tabCc, id, name, first) {
+  tabCc.getRange("Whole").insertOoxml(pkg(dividerSdt(id, name, first)), "Before");
+}
+
+/**
+ * Makes sure the document has the expected shape. Fixes:
+ *  - a document with no tabs yet (wraps everything in "Tab 1")
+ *  - copied tabs that share an id
+ *  - missing, misplaced, stale or orphaned title pages
+ * Returns the fresh structure.
+ */
+export async function ensureStructure(context, { renames = {} } = {}) {
+  let s = await readTabs(context);
+
+  if (s.tabs.length === 0) {
+    const cc = context.document.body.insertContentControl();
+    cc.tag = TAB_PREFIX + newId();
+    cc.title = "Tab 1";
+    cc.appearance = "Hidden";
+    await context.sync();
+    // Old title pages without content are removed below.
+    s = await readTabs(context);
+  }
+
+  let changed = false;
+
+  // Copies of a tab (e.g. copy/paste in Word) get their own id.
+  for (const t of s.tabs) {
+    if (t.dup) {
+      t.id = newId();
+      t.cc.tag = TAB_PREFIX + t.id;
+      changed = true;
+    }
+  }
+  if (changed) {
+    await context.sync();
+    s = await readTabs(context);
+    changed = false;
+  }
+
+  const tabIds = new Set(s.tabs.map((t) => t.id));
+  // Title pages with no tab, or extra ones.
+  for (const [id, list] of s.dividers) {
+    list.forEach((d, i) => {
+      if (!tabIds.has(id) || i > 0) {
+        deleteCc(d.cc);
+        changed = true;
+      }
+    });
+  }
+  if (changed) {
+    await context.sync();
+    s = await readTabs(context);
+    changed = false;
+  }
+
+  // Each tab needs its own, correct title page directly before it.
+  for (let i = 0; i < s.order.length; i++) {
+    const o = s.order[i];
+    if (o.kind !== "tab") continue;
+    const tabIndex = s.tabs.indexOf(o.t);
+    const first = tabIndex === 0;
+    const name = renames[o.id] ?? o.t.name;
+    const prev = s.order[i - 1];
+    const good =
+      prev && prev.kind === "div" && prev.id === o.id &&
+      prev.d.variant === (first ? "f" : "n") && prev.d.title === name;
+    if (good) continue;
+    const existing = s.dividers.get(o.id);
+    if (existing) existing.forEach((d) => deleteCc(d.cc));
+    insertDividerBefore(o.cc, o.id, name, first);
+    changed = true;
+  }
+  if (changed) {
+    await context.sync();
+    s = await readTabs(context);
+  }
+  return s;
+}
+
+/**
+ * Shows one tab (mode "single") or every tab (mode "all") by toggling hidden text.
+ * Returns false if this version of Word can't hide text.
+ */
+export async function applyView(context, s, view, canHide) {
+  if (!canHide) return false;
+  const many = s.tabs.length > 1;
+  for (const t of s.tabs) {
+    const show = view.mode === "all" || t.id === view.activeId;
+    t.cc.font.hidden = !show;
+    const divs = s.dividers.get(t.id) || [];
+    for (const d of divs) {
+      d.cc.cannotEdit = false;
+      d.cc.font.hidden = !(view.mode === "all" && many);
+      d.cc.cannotEdit = true;
+    }
+  }
+  await context.sync();
+  return true;
+}
+
+export async function addTab(context, name) {
+  const s = await readTabs(context);
+  const last = s.tabs[s.tabs.length - 1];
+  const id = newId();
+  const xml = pkg(dividerSdt(id, name, false) + contentSdt(id, name));
+  last.cc.getRange("Whole").insertOoxml(xml, "After");
+  await context.sync();
+  return id;
+}
+
+export async function renameTab(context, id, name) {
+  const s = await readTabs(context);
+  const t = s.tabs.find((x) => x.id === id);
+  if (!t) return;
+  t.cc.title = name;
+  await context.sync();
+  await ensureStructure(context, { renames: { [id]: name } });
+}
+
+// Inserts a copy of a tab next to `anchor` and makes sure the copy carries the
+// tab marker (some Word versions drop it when copying), returning nothing.
+async function insertCopy(context, anchor, where, ooxml, id, name) {
+  const r = anchor.insertOoxml(ooxml, where);
+  r.load("isEmpty");
+  await context.sync();
+  const after = await readTabs(context);
+  const copies = after.tabs.filter((x) => x.id === id);
+  if (copies.length >= 2) return;
+  const cc = r.insertContentControl();
+  cc.tag = TAB_PREFIX + id;
+  cc.title = name;
+  cc.appearance = "Hidden";
+  await context.sync();
+}
+
+export async function duplicateTab(context, id, name) {
+  const s = await readTabs(context);
+  const t = s.tabs.find((x) => x.id === id);
+  if (!t) return null;
+  const ox = t.cc.getRange("Whole").getOoxml();
+  await context.sync();
+  await insertCopy(context, t.cc.getRange("Whole"), "After", ox.value, id, t.name);
+  // The copy is the second control with this id; give it its own id and name.
+  const after = await readTabs(context);
+  const copies = after.tabs.filter((x) => x.id === id);
+  if (copies.length < 2) return null;
+  const copy = copies[copies.length - 1];
+  const newTabId = newId();
+  copy.cc.tag = TAB_PREFIX + newTabId;
+  copy.cc.title = name;
+  await context.sync();
+  return newTabId;
+}
+
+export async function deleteTab(context, id) {
+  const s = await readTabs(context);
+  if (s.tabs.length <= 1) return;
+  const t = s.tabs.find((x) => x.id === id);
+  if (!t) return;
+  (s.dividers.get(id) || []).forEach((d) => deleteCc(d.cc));
+  deleteCc(t.cc);
+  await context.sync();
+}
+
+/** Moves a tab so it ends up at position `toIndex` in the new order. */
+export async function moveTab(context, id, toIndex) {
+  const s = await readTabs(context);
+  const from = s.tabs.findIndex((x) => x.id === id);
+  if (from < 0 || from === toIndex) return;
+  const t = s.tabs[from];
+  const others = s.tabs.filter((x) => x.id !== id);
+  const ox = t.cc.getRange("Whole").getOoxml();
+  await context.sync();
+  if (toIndex >= others.length) {
+    await insertCopy(context, others[others.length - 1].cc.getRange("Whole"), "After", ox.value, id, t.name);
+  } else {
+    const target = others[toIndex];
+    const td = (s.dividers.get(target.id) || [])[0];
+    await insertCopy(context, (td ? td.cc : target.cc).getRange("Whole"), "Before", ox.value, id, t.name);
+  }
+  // Remove the original (these proxies still point at it) and its title page.
+  (s.dividers.get(id) || []).forEach((d) => deleteCc(d.cc));
+  deleteCc(t.cc);
+  await context.sync();
+}
+
+/** Puts the cursor at the start of a tab and scrolls there. */
+export async function goToTab(context, s, id) {
+  const t = s.tabs.find((x) => x.id === id);
+  if (!t) return;
+  t.cc.getRange("Start").select();
+  await context.sync();
+}
+
+/** Which tab the cursor is in, or null. */
+export async function tabAtSelection(context) {
+  const sel = context.document.getSelection();
+  const ccs = sel.parentContentControlOrNullObject;
+  ccs.load("tag,isNullObject");
+  await context.sync();
+  if (ccs.isNullObject) return null;
+  // The cursor may sit in one of the user's own content controls inside a tab.
+  let cc = ccs;
+  for (let i = 0; i < 8 && !cc.isNullObject; i++) {
+    const tag = cc.tag || "";
+    if (tag.startsWith(TAB_PREFIX)) return tag.slice(TAB_PREFIX.length);
+    if (tag.startsWith(DIV_PREFIX)) return tag.slice(DIV_PREFIX.length).split(":")[0];
+    cc = cc.parentContentControlOrNullObject;
+    cc.load("tag,isNullObject");
+    await context.sync();
+  }
+  return null;
+}
+
+/** Deletes empty paragraphs that sit between tabs (left over after moving or deleting). */
+export async function tidyBetweenTabs(context) {
+  const paras = context.document.body.paragraphs;
+  paras.load("items/text,items/tableNestingLevel");
+  await context.sync();
+  const parents = paras.items.map((p) => {
+    const cc = p.parentContentControlOrNullObject;
+    cc.load("isNullObject");
+    return cc;
+  });
+  await context.sync();
+  const candidates = [];
+  paras.items.forEach((p, i) => {
+    const last = i === paras.items.length - 1;
+    if (!last && parents[i].isNullObject && p.text === "" && p.tableNestingLevel === 0) candidates.push(p);
+  });
+  if (!candidates.length) return;
+  const pics = candidates.map((p) => {
+    const c = p.inlinePictures;
+    c.load("items");
+    return c;
+  });
+  await context.sync();
+  candidates.forEach((p, i) => {
+    if (pics[i].items.length === 0) p.delete();
+  });
+  await context.sync();
+}

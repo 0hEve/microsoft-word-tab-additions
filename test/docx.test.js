@@ -1,0 +1,63 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import JSZip from "jszip";
+import { findSdts, rewriteDocumentXml, buildExportDocx } from "../addin/src/docx.js";
+
+const div = (id, name, first, hidden) =>
+  `<w:sdt><w:sdtPr><w:alias w:val="${name}"/><w:tag w:val="wta:div:${id}:${first ? "f" : "n"}"/></w:sdtPr><w:sdtContent><w:p><w:r><w:rPr>${hidden ? "<w:vanish/>" : ""}</w:rPr><w:t>${name}</w:t></w:r></w:p></w:sdtContent></w:sdt>`;
+const tab = (id, text, hidden, inner = "") =>
+  `<w:sdt><w:sdtPr><w:alias w:val="x"/><w:tag w:val="wta:tab:${id}"/></w:sdtPr><w:sdtContent><w:p><w:r><w:rPr>${hidden ? "<w:vanish/>" : ""}</w:rPr><w:t>${text}</w:t></w:r></w:p>${inner}</w:sdtContent></w:sdt>`;
+const userCc = `<w:sdt><w:sdtPr><w:tag w:val="mine"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>user control</w:t></w:r></w:p></w:sdtContent></w:sdt>`;
+
+const body = (inner) => `<w:document><w:body>${inner}<w:p/><w:sectPr/></w:body></w:document>`;
+const doc = body(div("a", "Alpha", true, true) + tab("a", "alpha text", true) + div("b", "Beta", false, true) + tab("b", "beta text", false, userCc) + div("c", "Gamma", false, true) + tab("c", "gamma text", true));
+
+test("finds nested content controls", () => {
+  const tags = findSdts(doc).map((s) => s.tag);
+  assert.deepEqual(tags, ["wta:div:a:f", "wta:tab:a", "wta:div:b:n", "wta:tab:b", "mine", "wta:div:c:n", "wta:tab:c"]);
+});
+
+test("single tab export keeps only that tab, without its title page", () => {
+  const out = rewriteDocumentXml(doc, "b");
+  assert.match(out, /beta text/);
+  assert.match(out, /user control/);
+  assert.doesNotMatch(out, /alpha text|gamma text|Alpha|Beta<|Gamma/);
+  assert.doesNotMatch(out, /wta:/);
+  assert.match(out, /<w:sectPr\/>/);
+});
+
+test("single export of a hidden tab makes its text visible", () => {
+  const out = rewriteDocumentXml(doc, "c");
+  assert.match(out, /gamma text/);
+  assert.doesNotMatch(out, /<w:vanish\/>/);
+});
+
+test("all-tabs export keeps every tab and title page, visible, in order", () => {
+  const out = rewriteDocumentXml(doc, "all");
+  const order = ["Alpha", "alpha text", "Beta", "beta text", "user control", "Gamma", "gamma text"].map((s) => out.indexOf(s));
+  assert.ok(order.every((v, i) => v >= 0 && (i === 0 || v > order[i - 1])), "content in order");
+  assert.doesNotMatch(out, /<w:vanish\/>/);
+  assert.doesNotMatch(out, /wta:/);
+  assert.match(out, /<w:tag w:val="mine"\/>/, "user's own controls stay");
+});
+
+test("all-tabs export of a one-tab document has no title page", () => {
+  const one = body(div("a", "Only", true, true) + tab("a", "only text", false));
+  const out = rewriteDocumentXml(one, "all");
+  assert.match(out, /only text/);
+  assert.doesNotMatch(out, /Only</);
+});
+
+test("builds a real .docx and drops add-in parts", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<Types><Override PartName="/word/webextensions/webextension1.xml" ContentType="x"/><Override PartName="/word/document.xml" ContentType="y"/></Types>`);
+  zip.file("_rels/.rels", `<Relationships><Relationship Id="r1" Type="http://schemas.microsoft.com/office/2011/relationships/webextensiontaskpanes" Target="word/webextensions/taskpanes.xml"/><Relationship Id="r2" Type="officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/document.xml", doc);
+  zip.file("word/webextensions/taskpanes.xml", "<x/>");
+  const bytes = await zip.generateAsync({ type: "uint8array" });
+  const out = await JSZip.loadAsync(await buildExportDocx(bytes, "a", JSZip));
+  assert.equal(out.file("word/webextensions/taskpanes.xml"), null);
+  assert.doesNotMatch(await out.file("_rels/.rels").async("string"), /webextension/);
+  assert.doesNotMatch(await out.file("[Content_Types].xml").async("string"), /webextension/);
+  assert.match(await out.file("word/document.xml").async("string"), /alpha text/);
+});
