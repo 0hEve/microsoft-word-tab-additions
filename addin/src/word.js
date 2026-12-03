@@ -106,10 +106,21 @@ export async function ensureStructure(context, { renames = {} } = {}) {
   let s = await readTabs(context);
 
   if (s.tabs.length === 0) {
-    const cc = context.document.body.insertContentControl();
-    cc.tag = TAB_PREFIX + newId();
-    cc.title = "Tab 1";
-    cc.appearance = "Hidden";
+    const body = context.document.body;
+    const ox = body.getOoxml();
+    await context.sync();
+    const inner = ox.value.slice(ox.value.indexOf("<w:body>"), ox.value.indexOf("</w:body>"));
+    const blank = !/<w:(t|tbl|drawing|pict|object|sdt|fldSimple|instrText)[ >]/.test(inner) && (inner.match(/<w:p[ >\/]/g) || []).length <= 1;
+    if (blank) {
+      // An empty document: put in an empty tab (wrapping nothing would show Word's
+      // "Click or tap here to enter text" placeholder).
+      body.paragraphs.getFirst().insertOoxml(pkg(contentSdt(newId(), "Tab 1")), "Replace");
+    } else {
+      const cc = body.insertContentControl();
+      cc.tag = TAB_PREFIX + newId();
+      cc.title = "Tab 1";
+      cc.appearance = "Hidden";
+    }
     await context.sync();
     // Old title pages without content are removed below.
     s = await readTabs(context);
@@ -181,10 +192,13 @@ export async function applyView(context, s, view, canHide) {
   for (const t of s.tabs) {
     const show = view.mode === "all" || t.id === view.activeId;
     t.cc.font.hidden = !show;
+    // The content range can leave out the final paragraph mark; include it.
+    t.cc.getRange("Whole").font.hidden = !show;
     const divs = s.dividers.get(t.id) || [];
     for (const d of divs) {
       d.cc.cannotEdit = false;
       d.cc.font.hidden = !(view.mode === "all" && many);
+      d.cc.getRange("Whole").font.hidden = !(view.mode === "all" && many);
       d.cc.cannotEdit = true;
     }
   }
@@ -196,11 +210,7 @@ export async function addTab(context, name) {
   const s = await readTabs(context);
   const last = s.tabs[s.tabs.length - 1];
   const id = newId();
-  const p = emptyParagraphNextTo(last.cc, "After");
-  const cc = p.insertContentControl();
-  cc.tag = TAB_PREFIX + id;
-  cc.title = name;
-  cc.appearance = "Hidden";
+  emptyParagraphNextTo(last.cc, "After").insertOoxml(pkg(contentSdt(id, name)), "Replace");
   await context.sync();
   return id; // its title page is added by ensureStructure
 }

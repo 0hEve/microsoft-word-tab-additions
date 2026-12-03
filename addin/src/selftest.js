@@ -98,7 +98,21 @@ export async function runSelfTest(api) {
     return [/First tab text/.test(x), /Second tab text/.test(x), />Beta</.test(x)].join(",") + " (want false,true,false)";
   });
   await step("rename Tab 1 to Alpha", async () => names(await api.rename(byName(snap, "Tab 1").id, "Alpha")));
-  await step("blob download api", async () => typeof URL.createObjectURL + "/" + ("download" in document.createElement("a")));
+  await step("download tries", async () => {
+    const fire = (href, name) => {
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    };
+    fire(URL.createObjectURL(new Blob(["blob ok"], { type: "text/plain" })), "wta-dl-blob.txt");
+    await new Promise((r) => setTimeout(r, 1500));
+    fire("data:text/plain;base64," + btoa("data ok"), "wta-dl-data.txt");
+    await new Promise((r) => setTimeout(r, 1500));
+    return "fired";
+  });
   await step("structure", () =>
     Word.run(async (c) => {
       const ccs = c.document.body.contentControls;
