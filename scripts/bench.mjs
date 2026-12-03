@@ -263,20 +263,22 @@ function summarize(runs) {
   // Headline numbers (lower is better).
   put("load.tabsShown", runs.map((r) => r.load.marks["tabs-shown"]));
   put("load.openToTabsShown", runs.map((r) => r.load.openToTabsShown));
-  put("add.ms", runs.flatMap((r) => r.add.filter((a) => a.ok).map((a) => a.ms)));
-  put("select.ms", runs.flatMap((r) => r.select.map((a) => a.ms)));
+  const okAdds = (r) => r.add.filter((a) => a.ok);
+  const okSelects = (r) => r.select.filter((a) => a.ok);
+  put("add.ms", runs.flatMap((r) => okAdds(r).map((a) => a.ms)));
+  put("select.ms", runs.flatMap((r) => okSelects(r).map((a) => a.ms)));
   // Where the time goes.
   for (const k of ["htmlReceived", "domContentLoaded", "main-js", "office-ready"]) put("load.mark." + k, runs.map((r) => r.load.marks[k]));
   const keys = (pick) => [...new Set(runs.flatMap(pick))];
   for (const k of keys((r) => Object.keys(r.load.spans))) put("load.span." + k, runs.map((r) => r.load.spans[k]));
-  for (const k of keys((r) => r.add.flatMap((a) => Object.keys(a.spans)))) put("add.span." + k, runs.flatMap((r) => r.add.map((a) => a.spans[k])));
-  for (const k of keys((r) => r.select.flatMap((a) => Object.keys(a.spans)))) put("select.span." + k, runs.flatMap((r) => r.select.map((a) => a.spans[k])));
+  for (const k of keys((r) => okAdds(r).flatMap((a) => Object.keys(a.spans)))) put("add.span." + k, runs.flatMap((r) => okAdds(r).map((a) => a.spans[k])));
+  for (const k of keys((r) => okSelects(r).flatMap((a) => Object.keys(a.spans)))) put("select.span." + k, runs.flatMap((r) => okSelects(r).map((a) => a.spans[k])));
   for (const k of keys((r) => r.load.resources.map((x) => x.name))) {
     put("load.res." + k, runs.map((r) => (r.load.resources.find((x) => x.name === k) || {}).end));
   }
   // How adding scales with the number of tabs.
   const byCount = {};
-  for (const r of runs) for (const a of r.add) (byCount[a.tabsBefore] ||= []).push(a.ms);
+  for (const r of runs) for (const a of okAdds(r)) (byCount[a.tabsBefore] ||= []).push(a.ms);
   for (const [n, xs] of Object.entries(byCount)) put(`add.withTabs.${n}`, xs);
   return metrics;
 }
