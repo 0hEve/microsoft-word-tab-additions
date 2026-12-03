@@ -73,6 +73,8 @@ export async function runBench(api, app) {
   }
   try {
     await waitFor(() => app.state.tabs.length > 0, 60000);
+    // The list shows before loading finishes; wait for it, so every load step is recorded.
+    await waitFor(() => perf.list().some((r) => r.name === "load" && r.ms != null), 60000);
     result.load = loadTimeline();
     result.load.tabsShownEpoch = performance.timeOrigin + result.load.marks["tabs-shown"];
     result.load.tabCount = app.state.tabs.length;

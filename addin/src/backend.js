@@ -117,7 +117,8 @@ export function createWordBackend() {
    *  - onRead: called with the tab list as soon as it is known, before the show/hide work.
    */
   async function sync(context, { renames, hidden = false, only = null, expect = null, goTo = false, onRead } = {}) {
-    const s = await span("ensureStructure", () => W.ensureStructure(context, { renames, hidden }));
+    // Reading hidden text needs the same Word version as hiding it.
+    const s = await span("ensureStructure", () => W.ensureStructure(context, { renames, hidden: hidden && canHide }));
     const ids = s.tabs.map((t) => t.id);
     const expected = (expect || tabs.map((t) => t.id)).join();
     const hadMany = tabs.length > 1;
