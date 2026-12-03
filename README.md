@@ -125,6 +125,8 @@ npm run screenshots             # redo the panel images (needs a Chromium for Pl
 
 **Releasing:** push a tag such as `v1.2.0`. GitHub Actions builds the helper for Apple silicon and Intel, packages everything and publishes the release. Installed copies update within a day.
 
+**Measuring speed inside Word:** `npm run bench -- --setup` adds a "Tabs Bench" add-in to Word (restart Word once). After that, `npm run bench` opens test documents in Word, then measures how long the panel takes to show the tabs, how long adding a tab takes, and how long switching tabs takes, with a breakdown per step. It serves this folder on `localhost:47914`, so the installed add-in is not touched. `--baseline` saves the run to compare later runs against (`.bench/baseline.json`). Word's timings vary from run to run, so compare medians over several runs (`--runs 10`).
+
 **Testing inside Word:** put `scripts/manifest.selftest.xml` into Word's add-in folder, then open a document that loads that add-in. The panel runs every action and writes the results to `~/Library/Application Support/WordTabAdditions/debug.log`.
 
 ## License

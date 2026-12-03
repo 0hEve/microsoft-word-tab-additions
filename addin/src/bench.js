@@ -1,0 +1,104 @@
+// Speed benchmark that runs inside real Word. Only loaded when the panel's
+// address has ?bench (see scripts/manifest.bench.xml); scripts/bench.mjs
+// serves this page, opens a test document, and collects what this posts.
+//
+// Measures:
+//   load:   panel page start -> tab list shown (and the steps in between)
+//   add:    "+" clicked -> new tab shown in the list (the user's wait)
+//   select: clicking a tab -> Word shows it (the list itself updates instantly)
+import * as perf from "./perf.js";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const round = (n) => Math.round(n * 10) / 10;
+
+async function waitFor(check, ms) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await sleep(20);
+  }
+}
+
+// Spans recorded since `from`, as { "add/word/sync/applyView": ms, ... } (summed if repeated).
+function spansSince(from) {
+  const out = {};
+  for (const r of perf.list(from)) if (r.ms != null) out[r.name] = round((out[r.name] || 0) + r.ms);
+  return out;
+}
+
+function loadTimeline() {
+  const marks = {};
+  for (const r of perf.list()) if (r.ms == null && !(r.name in marks)) marks[r.name] = round(r.at);
+  const nav = performance.getEntriesByType("navigation")[0];
+  const resources = performance
+    .getEntriesByType("resource")
+    .filter((e) => e.startTime < (marks["tabs-shown"] ?? Infinity) && !/bench/.test(e.name))
+    .map((e) => ({
+      name: new URL(e.name, location.href).pathname,
+      start: round(e.startTime),
+      end: round(e.responseEnd),
+      kb: e.transferSize ? round(e.transferSize / 1024) : undefined,
+    }));
+  return {
+    marks: {
+      htmlReceived: nav ? round(nav.responseEnd) : undefined,
+      domContentLoaded: nav ? round(nav.domContentLoadedEventEnd) : undefined,
+      ...marks,
+    },
+    spans: Object.fromEntries(Object.entries(spansSince(0)).filter(([k]) => k.startsWith("load"))),
+    resources,
+  };
+}
+
+export async function runBench(_api, app) {
+  const result = { ok: true, errors: [], startedAt: performance.timeOrigin };
+  let cfg = { adds: 5, selects: 4, gapMs: 1200 };
+  try {
+    cfg = { ...cfg, ...(await (await fetch("api/bench/config", { cache: "no-store" })).json()) };
+  } catch (e) {
+    /* defaults */
+  }
+  try {
+    await waitFor(() => app.state.tabs.length > 0, 60000);
+    result.load = loadTimeline();
+    result.load.tabsShownEpoch = performance.timeOrigin + result.load.marks["tabs-shown"];
+    result.load.tabCount = app.state.tabs.length;
+
+    // Let the selection-change check that follows loading finish first.
+    await sleep(cfg.gapMs);
+
+    result.add = [];
+    for (let i = 0; i < cfg.adds; i++) {
+      const n = app.state.tabs.length;
+      const from = perf.count();
+      const t = perf.now();
+      await app.actions.add();
+      const ms = perf.now() - t;
+      const ok = app.state.tabs.length === n + 1;
+      if (!ok) result.errors.push(`add #${i + 1}: tab count ${n} -> ${app.state.tabs.length}`);
+      result.add.push({ ms: round(ms), tabsBefore: n, ok, spans: spansSince(from) });
+      await sleep(cfg.gapMs);
+    }
+
+    result.select = [];
+    for (let i = 0; i < cfg.selects; i++) {
+      const tabs = app.state.tabs;
+      const target = tabs[i % 2 === 0 ? 0 : tabs.length - 1];
+      const from = perf.count();
+      const t = perf.now();
+      await app.actions.select(target.id);
+      const ms = perf.now() - t;
+      const spans = spansSince(from);
+      // The list switches before Word does; Word finished only if the step after it ran.
+      const ok = spans["select/persist"] != null && app.state.activeId === target.id;
+      if (!ok) result.errors.push(`select #${i + 1}: Word did not switch`);
+      result.select.push({ ms: round(ms), tabs: tabs.length, ok, spans });
+      await sleep(cfg.gapMs);
+    }
+  } catch (e) {
+    result.ok = false;
+    result.errors.push(String((e && e.message) || e));
+  }
+  result.ok = result.ok && result.errors.length === 0;
+  await fetch("api/bench/result", { method: "POST", body: JSON.stringify(result) }).catch(() => {});
+}

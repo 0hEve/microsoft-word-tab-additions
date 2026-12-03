@@ -10,6 +10,7 @@ const ICONS = {
 };
 
 import { devlog } from "./devlog.js";
+import { mark } from "./perf.js";
 
 export function startApp(api, { root = document.getElementById("app"), platform = "" } = {}) {
   const state = { tabs: [], activeId: null, mode: "single", canHide: api.canHide, renamingId: null };
@@ -54,12 +55,17 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     return queue;
   }
 
+  let shown = false;
   function apply(snap) {
     state.tabs = snap.tabs;
     state.activeId = snap.activeId;
     state.mode = snap.mode;
     state.canHide = snap.canHide;
     render();
+    if (!shown && state.tabs.length) {
+      shown = true;
+      mark("tabs-shown");
+    }
   }
 
   let toastTimer;
@@ -121,7 +127,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       if (id === state.activeId && state.mode === "single") return;
       state.activeId = id;
       render();
-      run(() => api.select(id), { quiet: true });
+      return run(() => api.select(id), { quiet: true });
     },
     add: () =>
       run(async () => {
