@@ -190,19 +190,21 @@ export async function ensureStructure(context, { renames = {} } = {}) {
  * Shows one tab (mode "single") or every tab (mode "all") by toggling hidden text.
  * Returns false if this version of Word can't hide text.
  */
-export async function applyView(context, s, view, canHide) {
+export async function applyView(context, s, view, canHide, only = null) {
   if (!canHide) return false;
   const many = s.tabs.length > 1;
   for (const t of s.tabs) {
+    if (only && !only.includes(t.id)) continue;
     const show = view.mode === "all" || t.id === view.activeId;
     t.cc.font.hidden = !show;
     // The content range can leave out the final paragraph mark; include it.
     t.cc.getRange("Whole").font.hidden = !show;
     const divs = s.dividers.get(t.id) || [];
     for (const d of divs) {
+      const showDiv = view.mode === "all" && many;
       d.cc.cannotEdit = false;
-      d.cc.font.hidden = !(view.mode === "all" && many);
-      d.cc.getRange("Whole").font.hidden = !(view.mode === "all" && many);
+      d.cc.font.hidden = !showDiv;
+      d.cc.getRange("Whole").font.hidden = !showDiv;
       d.cc.cannotEdit = true;
     }
   }

@@ -3,11 +3,13 @@
 // Only runs when the panel is opened with ?selftest in its address
 // (see scripts/manifest.selftest.xml). Writes a result line at the end of the document.
 import { buildExportDocx, findSdts } from "./docx.js";
+import { devlog } from "./devlog.js";
 
 export async function runSelfTest(api) {
   const log = [];
   const trace = [];
   const rlog = (m) => {
+    devlog(m);
     trace.push(String(m).slice(0, 400));
     try {
       Office.context.document.settings.set("wta.debug", trace.join("\n"));
@@ -122,9 +124,35 @@ export async function runSelfTest(api) {
       return ccs.items.map((x) => x.tag + "=" + x.title).join(" ; ");
     })
   );
+  devlog("SELFTEST DONE " + log.filter((x) => !x.ok).length + " failed");
   const line = "WTA-SELFTEST " + JSON.stringify({ platform: Office.context.platform, canHide: api.canHide, log });
   await Word.run(async (c) => {
     c.document.body.insertParagraph(line, "End");
     await c.sync();
   });
+}
+
+// Developer check: closing the panel shows everything; reopening it (ribbon button) restores one tab.
+export async function runPaneTest(api) {
+  const vis = [];
+  Office.addin.onVisibilityModeChanged((args) => vis.push(args.visibilityMode));
+  const hidden = () =>
+    Word.run(async (c) => {
+      const o = c.document.body.getOoxml();
+      await c.sync();
+      return /<w:vanish\/>/.test(o.value);
+    });
+  await new Promise((r) => setTimeout(r, 2000));
+  let s = await api.load();
+  if (s.tabs.length < 2) s = await api.add("Tab 2");
+  await api.select(s.tabs[0].id);
+  devlog("PANE before hide: hidden text present =", await hidden());
+  await Office.addin.hide();
+  await new Promise((r) => setTimeout(r, 3000));
+  devlog("PANE after hide: events", vis.join(","), "hidden text present =", await hidden());
+  devlog("PANE WAITING FOR RIBBON CLICK");
+  for (let i = 0; i < 120 && !vis.includes("Taskpane"); i++) await new Promise((r) => setTimeout(r, 500));
+  await new Promise((r) => setTimeout(r, 5000));
+  devlog("PANE after reopen: events", vis.join(","), "hidden text present =", await hidden());
+  devlog("SELFTEST DONE");
 }

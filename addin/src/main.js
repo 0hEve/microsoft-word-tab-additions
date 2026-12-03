@@ -11,7 +11,14 @@ Office.onReady((info) => {
   }
   const api = createWordBackend();
   const app = startApp(api, { platform: String(Office.context.platform || "") });
-  if (new URLSearchParams(location.search).has("selftest")) {
+  try {
+    Office.addin.onVisibilityModeChanged((args) => app.paneVisibility(args.visibilityMode));
+  } catch (e) {
+    /* needs the shared runtime (Word 2021+ / Microsoft 365) */
+  }
+  if (new URLSearchParams(location.search).get("selftest") === "pane") {
+    import("./selftest.js").then((m) => m.runPaneTest(api));
+  } else if (new URLSearchParams(location.search).has("selftest")) {
     import("./selftest.js").then((m) => m.runSelfTest(api, app));
   }
 });

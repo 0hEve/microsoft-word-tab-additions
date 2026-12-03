@@ -1,0 +1,42 @@
+name: Release
+# Push a tag like v1.2.0 to publish a release. Installed copies pick it up within a day.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci && npm test
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: Build the helper (Apple silicon + Intel)
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          echo "$V" > VERSION
+          cd helper
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=$V" -o ../dist-arm64 .
+          GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$V" -o ../dist-amd64 .
+          cd ..
+          lipo -create -output word-tabs-helper dist-arm64 dist-amd64
+          codesign --force --sign - word-tabs-helper
+      - name: Package
+        run: |
+          mkdir -p pkg/bin
+          cp word-tabs-helper pkg/bin/
+          cp -R addin pkg/www
+          rm -f pkg/www/src/selftest.js
+          cp VERSION manifest.xml pkg/
+          (cd pkg && zip -qr ../word-tabs-mac.zip .)
+          shasum -a 256 word-tabs-mac.zip > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" word-tabs-mac.zip SHA256SUMS install.sh uninstall.sh --title "$GITHUB_REF_NAME" --generate-notes

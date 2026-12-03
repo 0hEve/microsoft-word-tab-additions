@@ -99,9 +99,10 @@ button {
   to { transform: translateX(300%); }
 }
 
+/* Buttons sit on the left: Word for Mac puts its own (i) button in the top-right corner. */
 .bar {
   display: flex;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 2px;
   padding: 8px 8px 4px;
 }

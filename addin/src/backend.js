@@ -14,8 +14,20 @@ function setting(key, value) {
   return value;
 }
 
+// Word for Mac sometimes never calls back from saveAsync, so never wait on it for long.
 function saveSettings() {
-  return new Promise((resolve) => Office.context.document.settings.saveAsync(() => resolve()));
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, 1500);
+    try {
+      Office.context.document.settings.saveAsync(() => {
+        clearTimeout(t);
+        resolve();
+      });
+    } catch (e) {
+      clearTimeout(t);
+      resolve();
+    }
+  });
 }
 
 function getFile(type) {
@@ -75,10 +87,13 @@ export function createWordBackend() {
   }
 
   // Re-reads the document, repairs it, and shows the right tab(s).
-  async function sync(context, opts) {
+  // `only` limits the show/hide work to a few tabs (fast tab switching).
+  async function sync(context, opts, only) {
     const s = await W.ensureStructure(context, opts);
+    const before = tabs.map((t) => t.id).join();
     if (!s.tabs.some((t) => t.id === view.activeId)) view.activeId = s.tabs[0].id;
-    await W.applyView(context, s, view, canHide);
+    const sameTabs = before === s.tabs.map((t) => t.id).join();
+    await W.applyView(context, s, view, canHide, sameTabs ? only : null);
     tabs = s.tabs.map((t) => ({ id: t.id, name: t.name }));
     return s;
   }
@@ -94,9 +109,10 @@ export function createWordBackend() {
       return snapshot();
     },
     async select(id) {
+      const prev = view.activeId;
       view.activeId = id;
       await Word.run(async (c) => {
-        const s = await sync(c);
+        const s = await sync(c, undefined, view.mode === "single" ? [prev, id] : null);
         await W.goToTab(c, s, id);
       });
       await persist();
@@ -112,10 +128,19 @@ export function createWordBackend() {
       await persist();
       return snapshot();
     },
+    async focus(id) {
+      await Word.run(async (c) => {
+        const s = await W.readTabs(c);
+        await W.goToTab(c, s, id);
+      });
+      return null;
+    },
     async rename(id, name) {
       await Word.run(async (c) => {
         await W.renameTab(c, id, name);
-        await sync(c);
+        const s = await sync(c);
+        // Rebuilding the title page can move Word's cursor into hidden text.
+        if (view.mode === "single") await W.goToTab(c, s, view.activeId);
       });
       return snapshot();
     },
@@ -147,7 +172,8 @@ export function createWordBackend() {
     async move(id, toIndex) {
       await Word.run(async (c) => {
         await W.moveTab(c, id, toIndex);
-        await sync(c);
+        const s = await sync(c);
+        await W.goToTab(c, s, view.activeId);
       });
       return snapshot();
     },
@@ -161,6 +187,15 @@ export function createWordBackend() {
       await persist();
       return snapshot();
     },
+    /** Panel closed: show the whole document, so that is what Word saves. Not remembered as a setting. */
+    async revealAll() {
+      if (!canHide) return null;
+      await Word.run(async (c) => {
+        const s = await W.ensureStructure(c);
+        await W.applyView(c, s, { mode: "all" }, canHide);
+      });
+      return null;
+    },
     /** Light check after the user edits/moves around; returns a snapshot or null if nothing changed. */
     async poll() {
       let changed = false;
@@ -172,12 +207,16 @@ export function createWordBackend() {
           await sync(c);
           changed = true;
         }
+        const at = await W.tabAtSelection(c);
         if (view.mode === "all" || !canHide) {
-          const at = await W.tabAtSelection(c);
           if (at && at !== view.activeId && tabs.some((t) => t.id === at)) {
             view.activeId = at;
             changed = true;
           }
+        } else if (at !== view.activeId) {
+          // Never let typing land in a hidden tab (or outside every tab): bring the cursor back.
+          const s = await W.readTabs(c);
+          await W.goToTab(c, s, view.activeId);
         }
       });
       return changed ? snapshot() : null;

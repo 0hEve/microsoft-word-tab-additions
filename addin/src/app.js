@@ -9,6 +9,8 @@ const ICONS = {
   check: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" /></svg>',
 };
 
+import { devlog } from "./devlog.js";
+
 export function startApp(api, { root = document.getElementById("app"), platform = "" } = {}) {
   const state = { tabs: [], activeId: null, mode: "single", canHide: api.canHide, renamingId: null };
   let queue = Promise.resolve();
@@ -30,14 +32,19 @@ export function startApp(api, { root = document.getElementById("app"), platform 
 
   // ---- running work one step at a time -------------------------------------------------
   function run(work, { quiet = false } = {}) {
+    const label = (work.toString().match(/api\.(\w+)/) || [])[1] || "work";
     queue = queue.then(async () => {
       let t;
       if (!quiet) t = setTimeout(() => (progress.hidden = false), 150);
       try {
-        const snap = await work();
+        const snap = await Promise.race([
+          work(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Word took too long to respond.")), 20000)),
+        ]);
         if (snap) apply(snap);
       } catch (e) {
         console.error(e);
+        devlog("op", label, "FAILED", e && e.message, e && e.debugInfo && e.debugInfo.errorLocation);
         toast(friendlyError(e));
       } finally {
         clearTimeout(t);
@@ -65,6 +72,8 @@ export function startApp(api, { root = document.getElementById("app"), platform 
 
   // ---- drawing ---------------------------------------------------------------------------
   function render() {
+    const typing = list.querySelector(".rename");
+    const typed = typing && state.renamingId === typing.closest(".tab")?.dataset.id ? typing.value : null;
     list.innerHTML = "";
     for (const t of state.tabs) {
       const li = document.createElement("li");
@@ -80,10 +89,10 @@ export function startApp(api, { root = document.getElementById("app"), platform 
         <button class="icon-btn tab-more" title="Tab options" aria-label="Tab options">${ICONS.dots}</button>`;
       if (renaming) {
         const input = $(".rename", li);
-        input.value = t.name;
+        input.value = typed ?? t.name;
         queueMicrotask(() => {
           input.focus();
-          input.select();
+          if (typed === null) input.select();
         });
       } else {
         $(".tab-name", li).textContent = t.name;
@@ -116,9 +125,9 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     },
     add: () =>
       run(async () => {
-        const snap = await api.add(nextTabName());
-        state.renamingId = snap.activeId; // start typing a name right away
-        return snap;
+        // Word moves the keyboard to the new tab, ready for typing. Rename it any time
+        // with a double-click (Word doesn't let the panel keep the keyboard here).
+        return api.add(nextTabName());
       }),
     rename: (id) => {
       state.renamingId = id;
@@ -128,10 +137,13 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       state.renamingId = null;
       const t = state.tabs.find((x) => x.id === id);
       const name = value.replace(/\s+/g, " ").trim();
-      if (!t || !name || name === t.name) return render();
-      t.name = name;
-      render();
-      run(() => api.rename(id, name), { quiet: true });
+      if (t && name && name !== t.name) {
+        t.name = name;
+        render();
+        run(() => api.rename(id, name), { quiet: true });
+      } else {
+        render();
+      }
     },
     duplicate: (id) => {
       const t = state.tabs.find((x) => x.id === id);
@@ -286,10 +298,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     if (input) {
       const id = input.closest(".tab").dataset.id;
       if (e.key === "Enter") actions.commitRename(id, input.value);
-      if (e.key === "Escape") {
-        state.renamingId = null;
-        render();
-      }
+      if (e.key === "Escape") actions.commitRename(id, "");
       return;
     }
     const li = e.target.closest(".tab");
@@ -387,7 +396,26 @@ export function startApp(api, { root = document.getElementById("app"), platform 
 
   if (platform) document.documentElement.dataset.platform = platform;
   run(() => api.load());
-  return { state, actions };
+
+  // Closing the panel shows the whole document (that is also what gets saved);
+  // opening it again goes back to the tab you were on.
+  function paneVisibility(mode) {
+    if (mode === "Hidden") run(() => api.revealAll(), { quiet: true });
+    else run(() => retry(() => api.load()), { quiet: true });
+  }
+  return { state, actions, paneVisibility };
+}
+
+// Right after the panel reopens, Word briefly answers with "internal error".
+async function retry(fn, tries = 6) {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= tries) throw e;
+      await new Promise((r) => setTimeout(r, 700 * i));
+    }
+  }
 }
 
 function friendlyError(e) {
