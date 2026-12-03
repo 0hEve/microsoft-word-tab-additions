@@ -29,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cp manifest.xml install.sh uninstall.sh install.ps1 addin/
+      - run: scripts/stamp-version.sh "${GITHUB_SHA::8}" addin
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
