@@ -1,11 +1,13 @@
-/* global Word, Office, JSZip */
+/* global Word, Office */
 // Developer check that runs every tab action against the open document.
 // Only runs when the panel is opened with ?selftest in its address
 // (see scripts/manifest.selftest.xml). Writes a result line at the end of the document.
 import { buildExportDocx, findSdts } from "./docx.js";
 import { devlog } from "./devlog.js";
+import { loadJSZip } from "./backend.js";
 
-export async function runSelfTest(api) {
+// `inWindowOnly` skips the steps that open other windows or downloads (for the bench).
+export async function runSelfTest(api, _app, { inWindowOnly = false } = {}) {
   const log = [];
   const trace = [];
   const rlog = (m) => {
@@ -89,18 +91,20 @@ export async function runSelfTest(api) {
   await step("single", async () => (await api.setMode("single")).mode);
   await step("export docx all", async () => {
     const full = await api._getFile(Office.FileType.Compressed);
+    const JSZip = await loadJSZip();
     const z = await JSZip.loadAsync(await buildExportDocx(full, "all", JSZip));
     const x = await z.file("word/document.xml").async("string");
     return [/First tab text/.test(x), /Second tab text/.test(x), /wta:/.test(x), /<w:vanish\/>/.test(x)].join(",") + " (want true,true,false,false)";
   });
   await step("export docx Beta", async () => {
     const full = await api._getFile(Office.FileType.Compressed);
+    const JSZip = await loadJSZip();
     const z = await JSZip.loadAsync(await buildExportDocx(full, byName(snap, "Beta").id, JSZip));
     const x = await z.file("word/document.xml").async("string");
     return [/First tab text/.test(x), /Second tab text/.test(x), />Beta</.test(x)].join(",") + " (want false,true,false)";
   });
   await step("rename Tab 1 to Alpha", async () => names(await api.rename(byName(snap, "Tab 1").id, "Alpha")));
-  await step("download tries", async () => {
+  if (!inWindowOnly) await step("download tries", async () => {
     const fire = (href, name) => {
       const a = document.createElement("a");
       a.href = href;
@@ -115,7 +119,7 @@ export async function runSelfTest(api) {
     await new Promise((r) => setTimeout(r, 1500));
     return "fired";
   });
-  await step("export Beta via new window", async () => (await api.exportAs(byName(snap, "Beta").id, "docx")).how);
+  if (!inWindowOnly) await step("export Beta via new window", async () => (await api.exportAs(byName(snap, "Beta").id, "docx")).how);
   await step("structure", () =>
     Word.run(async (c) => {
       const ccs = c.document.body.contentControls;
@@ -130,6 +134,7 @@ export async function runSelfTest(api) {
     c.document.body.insertParagraph(line, "End");
     await c.sync();
   });
+  return log;
 }
 
 // Developer check: closing the panel shows everything; reopening it (ribbon button) restores one tab.

@@ -50,13 +50,26 @@ function loadTimeline() {
   };
 }
 
-export async function runBench(_api, app) {
+export async function runBench(api, app) {
   const result = { ok: true, errors: [], startedAt: performance.timeOrigin };
   let cfg = { adds: 5, selects: 4, gapMs: 1200 };
   try {
     cfg = { ...cfg, ...(await (await fetch("api/bench/config", { cache: "no-store" })).json()) };
   } catch (e) {
     /* defaults */
+  }
+  if (cfg.selftest) {
+    // Run the full self-test on this checkout's code instead of measuring.
+    try {
+      const { runSelfTest } = await import("./selftest.js");
+      result.selftest = await runSelfTest(api, app, { inWindowOnly: true });
+      result.ok = result.selftest.every((x) => x.ok);
+    } catch (e) {
+      result.ok = false;
+      result.errors.push(String((e && e.message) || e));
+    }
+    await fetch("api/bench/result", { method: "POST", body: JSON.stringify(result) }).catch(() => {});
+    return;
   }
   try {
     await waitFor(() => app.state.tabs.length > 0, 60000);

@@ -105,9 +105,12 @@ func main() {
 	log.Fatal(srv.ListenAndServeTLS("", ""))
 }
 
-// Microsoft's Office.js library is kept in a local copy, refreshed from
-// Microsoft's servers at most once a day, so the add-in also works offline.
+// Microsoft's Office.js library is kept in a local copy, so the add-in also works
+// offline. The copy is always served right away; when it is more than a day old it
+// is refreshed from Microsoft's servers in the background, for the next load.
 const officeCDN = "https://appsforoffice.microsoft.com/lib/1/hosted/"
+
+var officeRefreshing sync.Map // rel path -> true while a background refresh runs
 
 func serveOfficeJS(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/office/")
@@ -118,21 +121,19 @@ func serveOfficeJS(w http.ResponseWriter, r *http.Request) {
 	}
 	local := filepath.Join(appDir, "office-cache", clean)
 	fi, statErr := os.Stat(local)
-	if statErr != nil || time.Since(fi.ModTime()) > 24*time.Hour {
-		c := &http.Client{Timeout: 8 * time.Second}
-		if res, err := c.Get(officeCDN + rel); err == nil {
-			body, rerr := io.ReadAll(io.LimitReader(res.Body, 20<<20))
-			res.Body.Close()
-			if rerr == nil && res.StatusCode == 200 {
-				os.MkdirAll(filepath.Dir(local), 0o755)
-				tmp := local + ".tmp"
-				if os.WriteFile(tmp, body, 0o644) == nil {
-					os.Rename(tmp, local)
-				}
-			} else if res.StatusCode == 404 && statErr != nil {
-				http.NotFound(w, r)
-				return
-			}
+	switch {
+	case statErr != nil:
+		// No copy yet: this load has to wait for Microsoft's servers once.
+		if fetchOfficeFile(rel, local) == http.StatusNotFound {
+			http.NotFound(w, r)
+			return
+		}
+	case time.Since(fi.ModTime()) > 24*time.Hour:
+		if _, busy := officeRefreshing.LoadOrStore(rel, true); !busy {
+			go func() {
+				defer officeRefreshing.Delete(rel)
+				fetchOfficeFile(rel, local)
+			}()
 		}
 	}
 	if _, err := os.Stat(local); err != nil {
@@ -143,7 +144,38 @@ func serveOfficeJS(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, local)
 }
 
-// Debug log used by the in-Word self-test. Only accepts small local posts.
+// fetchOfficeFile downloads one Office.js file into the local copy. It returns the
+// HTTP status from Microsoft's servers, or 0 if they could not be reached.
+func fetchOfficeFile(rel, local string) int {
+	c := &http.Client{Timeout: 8 * time.Second}
+	res, err := c.Get(officeCDN + rel)
+	if err != nil {
+		return 0
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return res.StatusCode
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, 20<<20))
+	if err != nil {
+		return 0
+	}
+	if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+		return 0
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(local), filepath.Base(local)+".*.tmp")
+	if err != nil {
+		return 0
+	}
+	_, werr := tmp.Write(body)
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil || os.Rename(tmp.Name(), local) != nil {
+		os.Remove(tmp.Name())
+		return 0
+	}
+	return http.StatusOK
+}
+
 func handleLog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
