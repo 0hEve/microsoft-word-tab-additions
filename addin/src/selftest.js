@@ -2,14 +2,33 @@
 // Developer check that runs every tab action against the open document.
 // Only runs when the panel is opened with ?selftest in its address
 // (see manifest.selftest.xml). Writes a result line at the end of the document.
-import { buildExportDocx } from "./docx.js";
+import { buildExportDocx, findSdts } from "./docx.js";
 
 export async function runSelfTest(api) {
   const log = [];
+  const dump = () =>
+    Word.run(async (c) => {
+      const o = c.document.body.getOoxml();
+      await c.sync();
+      const xml = o.value.slice(o.value.indexOf("<w:body>"), o.value.indexOf("</w:body>"));
+      // Outline: [depth tag] and paragraph texts in order
+      const marks = [];
+      for (const sd of findSdts(xml)) marks.push({ at: sd.start, s: "[" + sd.depth + " " + sd.tag.replace("wta:", "") + "]" });
+      const re = /<w:p[ >][\s\S]*?<\/w:p>/g;
+      let m;
+      while ((m = re.exec(xml))) {
+        const t = (m[0].match(/<w:t[^>]*>[^<]*/g) || []).map((x) => x.replace(/<w:t[^>]*>/, "")).join("");
+        const hid = /<w:vanish\/>/.test(m[0]) ? "h" : "";
+        marks.push({ at: m.index, s: "p" + hid + "'" + t.slice(0, 18) + "'" + (/w:br w:type="page"/.test(m[0]) ? "^" : "") });
+      }
+      return marks.sort((a, b) => a.at - b.at).map((x) => x.s).join(" ");
+    });
   const step = async (name, fn) => {
     try {
       const r = await fn();
-      log.push({ name, ok: true, r });
+      let d = "";
+      try { d = await dump(); } catch (e) { d = "dump failed " + e.message; }
+      log.push({ name, ok: true, r, d });
       return r;
     } catch (e) {
       log.push({ name, ok: false, err: String((e && e.message) || e) });
