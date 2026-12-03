@@ -1,7 +1,7 @@
 /* global Word, Office, JSZip */
 // Developer check that runs every tab action against the open document.
 // Only runs when the panel is opened with ?selftest in its address
-// (see manifest.selftest.xml). Writes a result line at the end of the document.
+// (see scripts/manifest.selftest.xml). Writes a result line at the end of the document.
 import { buildExportDocx, findSdts } from "./docx.js";
 
 export async function runSelfTest(api) {

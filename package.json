@@ -8,8 +8,7 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "icons": "node scripts/make-icons.mjs",
-    "screenshots": "node scripts/screenshots.mjs",
-    "dev": "node scripts/dev-server.mjs"
+    "screenshots": "node scripts/screenshots.mjs"
   },
   "devDependencies": {
     "@types/office-js": "^1.0.618",
