@@ -5,7 +5,7 @@
 // Measures:
 //   load:   panel page start -> tab list shown (and the steps in between)
 //   add:    "+" clicked -> new tab shown in the list (the user's wait)
-//   select: switching tabs in Word (the list itself updates instantly)
+//   select: clicking a tab -> Word shows it (the list itself updates instantly)
 import * as perf from "./perf.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -50,7 +50,7 @@ function loadTimeline() {
   };
 }
 
-export async function runBench(api, app) {
+export async function runBench(_api, app) {
   const result = { ok: true, errors: [], startedAt: performance.timeOrigin };
   let cfg = { adds: 5, selects: 4, gapMs: 1200 };
   try {
@@ -86,7 +86,8 @@ export async function runBench(api, app) {
       const target = tabs[i % 2 === 0 ? 0 : tabs.length - 1];
       const from = perf.count();
       const t = perf.now();
-      await api.select(target.id);
+      await app.actions.select(target.id);
+      if (app.state.activeId !== target.id) result.errors.push(`select #${i + 1}: did not switch`);
       result.select.push({ ms: round(perf.now() - t), tabs: tabs.length, spans: spansSince(from) });
       await sleep(cfg.gapMs);
     }

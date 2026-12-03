@@ -223,6 +223,7 @@ async function oneRun(i, dir) {
   await run("open", ["-a", "Microsoft Word", file]);
   try {
     const r = await result;
+    if (!r.load) throw new Error("The panel did not load: " + r.errors.join("; "));
     r.load.openToTabsShown = Math.round(r.load.tabsShownEpoch - openedAt);
     r.load.openToPanelStart = Math.round(r.startedAt - openedAt);
     return r;
@@ -260,7 +261,7 @@ function summarize(runs) {
   // Headline numbers (lower is better).
   put("load.tabsShown", runs.map((r) => r.load.marks["tabs-shown"]));
   put("load.openToTabsShown", runs.map((r) => r.load.openToTabsShown));
-  put("add.ms", runs.flatMap((r) => r.add.map((a) => a.ms)));
+  put("add.ms", runs.flatMap((r) => r.add.filter((a) => a.ok).map((a) => a.ms)));
   put("select.ms", runs.flatMap((r) => r.select.map((a) => a.ms)));
   // Where the time goes.
   for (const k of ["htmlReceived", "domContentLoaded", "main-js", "office-ready"]) put("load.mark." + k, runs.map((r) => r.load.marks[k]));
@@ -318,17 +319,23 @@ async function main() {
   const metrics = summarize(runs);
   fs.mkdirSync(OUT, { recursive: true });
   const basePath = path.join(OUT, "baseline.json");
-  const baseline = fs.existsSync(basePath) ? JSON.parse(fs.readFileSync(basePath, "utf8")).metrics : null;
+  const saved = fs.existsSync(basePath) ? JSON.parse(fs.readFileSync(basePath, "utf8")) : null;
+  const workload = (o) => JSON.stringify([o.tabs, o.paras, o.adds, o.selects, o.gapMs]);
+  const baseline = saved && workload(saved.options) === workload(opt) ? saved.metrics : null;
   const record = { at: new Date().toISOString(), options: opt, metrics, runs };
   fs.writeFileSync(path.join(OUT, "last.json"), JSON.stringify(record, null, 2));
   console.log("");
   printTable(metrics, baseline);
-  if (flag("baseline")) {
+  if (saved && !baseline) console.log("\n(Not compared: the baseline used a different --tabs/--paras/--adds/--selects/--gap.)");
+  const failed = runs.some((r) => !r.ok);
+  if (failed) console.log("\nSome steps failed (see the errors above); the numbers are not reliable.");
+  if (flag("baseline") && failed) console.log("Baseline not saved.");
+  else if (flag("baseline")) {
     fs.writeFileSync(basePath, JSON.stringify(record, null, 2));
     console.log(`\nSaved as baseline: ${path.relative(ROOT, basePath)}`);
   }
   console.log(`\nAll numbers are medians. Full results: ${path.relative(ROOT, path.join(OUT, "last.json"))}`);
-  if (runs.some((r) => !r.ok)) process.exitCode = 1;
+  if (failed) process.exitCode = 1;
 }
 
 main().catch((e) => {

@@ -127,7 +127,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       if (id === state.activeId && state.mode === "single") return;
       state.activeId = id;
       render();
-      run(() => api.select(id), { quiet: true });
+      return run(() => api.select(id), { quiet: true });
     },
     add: () =>
       run(async () => {
