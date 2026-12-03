@@ -11,7 +11,10 @@
 // timings (addin/src/bench.js). Then it closes the document without saving. Repeat.
 //
 // Options: --runs 5  --tabs 3  --paras 30  --adds 5  --selects 4  --gap 1200
+//          --cached (the document already remembers its tab list, like one used with the panel before)
 //          --keep-open (leave the last document open)  --verbose (print the panel's log)
+//          --selftest (instead of measuring, run the full self-test of addin/src/selftest.js
+//                      on this checkout's code, in a one-tab document)
 import https from "node:https";
 import fs from "node:fs";
 import os from "node:os";
@@ -50,7 +53,9 @@ const opt = {
   selects: num("selects", 4),
   gapMs: num("gap", 1200),
   timeoutMs: num("timeout", 120) * 1000,
+  cached: flag("cached"),
 };
+if (flag("selftest")) Object.assign(opt, { runs: 1, tabs: 1 });
 
 // ---- AppleScript ------------------------------------------------------------------------------
 // Runs AppleScript from stdin, with arguments.
@@ -108,6 +113,7 @@ async function makeDocument(file) {
     ids.push(id);
     let paras = "";
     for (let p = 0; p < opt.paras; p++) paras += `<w:p><w:r><w:t>${esc(`${name}, paragraph ${p + 1}. ${LOREM}`)}</w:t></w:r></w:p>`;
+    if (flag("selftest")) paras = `<w:p><w:r><w:t>First tab text</w:t></w:r></w:p>`;
     body +=
       dividerSdt(id, name, i === 0) +
       `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${TAB_PREFIX}${id}"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent>${paras}</w:sdtContent></w:sdt>`;
@@ -119,7 +125,7 @@ async function makeDocument(file) {
   base.file(
     "word/webextensions/webextension1.xml",
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11" id="{5F4379C9-375E-4E3A-BFAA-56043AF50D02}"><we:reference id="${ADDIN_ID}" version="1.0.0.0" store="developer" storeType="Registry"/><we:alternateReferences/><we:properties>${prop("wta.activeId", ids[0])}${prop("wta.mode", "single")}${prop("Office.AutoShowTaskpaneWithDocument", true)}</we:properties><we:bindings/><we:snapshot xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></we:webextension>`
+<we:webextension xmlns:we="http://schemas.microsoft.com/office/webextensions/webextension/2010/11" id="{5F4379C9-375E-4E3A-BFAA-56043AF50D02}"><we:reference id="${ADDIN_ID}" version="1.0.0.0" store="developer" storeType="Registry"/><we:alternateReferences/><we:properties>${opt.cached ? prop("wta.tabs", ids.map((id, i) => ({ id, name: `Tab ${i + 1}` }))) : ""}${prop("wta.activeId", ids[0])}${prop("wta.mode", "single")}${prop("Office.AutoShowTaskpaneWithDocument", true)}</we:properties><we:bindings/><we:snapshot xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></we:webextension>`
   );
   base.file(
     "word/webextensions/taskpanes.xml",
@@ -187,7 +193,8 @@ function startServer() {
     async (req, res) => {
       const url = new URL(req.url, "https://localhost");
       const p = url.pathname;
-      if (p === "/api/bench/config") return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs }), "application/json");
+      if (p === "/api/bench/config")
+        return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs, selftest: flag("selftest") }), "application/json");
       if (req.method === "POST" && (p === "/api/bench/result" || p === "/api/log")) {
         let body = "";
         for await (const chunk of req) body += chunk;
@@ -225,6 +232,7 @@ async function oneRun(i, dir) {
   await run("open", ["-a", "Microsoft Word", file]);
   try {
     const r = await result;
+    if (r.selftest || flag("selftest")) return r;
     if (!r.load) throw new Error("The panel did not load: " + r.errors.join("; "));
     r.load.openToTabsShown = Math.round(r.load.tabsShownEpoch - openedAt);
     r.load.openToPanelStart = Math.round(r.startedAt - openedAt);
@@ -299,11 +307,30 @@ function printTable(metrics, baseline) {
 }
 
 // ---- main ---------------------------------------------------------------------------------------
-async function main() {
-  if (flag("setup")) return setup();
+async function selftest() {
   const server = await startServer();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wta-bench-"));
-  console.log(`Bench: ${opt.runs} runs, ${opt.tabs} tabs x ${opt.paras} paragraphs, ${opt.adds} adds, ${opt.selects} tab switches per run`);
+  try {
+    const r = await oneRun(0, dir);
+    for (const s of r.selftest || []) {
+      console.log(`${s.ok ? "ok  " : "FAIL"} ${s.name}: ${s.ok ? JSON.stringify(s.r) : s.err}`);
+      if (s.d && flag("verbose")) console.log("       " + s.d);
+    }
+    for (const e of r.errors) console.log("ERROR " + e);
+    console.log(r.ok ? "\nSelf-test passed." : "\nSelf-test FAILED.");
+    if (!r.ok) process.exitCode = 1;
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  if (flag("setup")) return setup();
+  if (flag("selftest")) return selftest();
+  const server = await startServer();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wta-bench-"));
+  console.log(`Bench: ${opt.runs} runs, ${opt.tabs} tabs x ${opt.paras} paragraphs, ${opt.adds} adds, ${opt.selects} tab switches per run${opt.cached ? ", cached tab list" : ""}`);
   const runs = [];
   try {
     for (let i = 0; i < opt.runs; i++) {
@@ -324,7 +351,7 @@ async function main() {
   fs.mkdirSync(OUT, { recursive: true });
   const basePath = path.join(OUT, "baseline.json");
   const saved = fs.existsSync(basePath) ? JSON.parse(fs.readFileSync(basePath, "utf8")) : null;
-  const workload = (o, v) => JSON.stringify([v, o.tabs, o.paras, o.adds, o.selects, o.gapMs]);
+  const workload = (o, v) => JSON.stringify([v, o.tabs, o.paras, o.adds, o.selects, o.gapMs, ...(o.cached ? ["cached"] : [])]);
   const baseline = saved && workload(saved.options, saved.version) === workload(opt, BENCH_VERSION) ? saved.metrics : null;
   const record = { version: BENCH_VERSION, at: new Date().toISOString(), options: opt, metrics, runs };
   fs.writeFileSync(path.join(OUT, "last.json"), JSON.stringify(record, null, 2));

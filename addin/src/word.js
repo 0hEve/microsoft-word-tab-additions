@@ -47,10 +47,14 @@ export function contentSdt(id, name) {
   return `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${TAB_PREFIX}${id}"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>`;
 }
 
-/** Reads the tab structure. Returns tabs in document order plus loose dividers. */
-export async function readTabs(context) {
+/**
+ * Reads the tab structure. Returns tabs in document order plus loose dividers.
+ * With `hidden`, also reads whether each part is hidden (in the same round trip),
+ * so applyView can skip parts that already look right.
+ */
+export async function readTabs(context, { hidden = false } = {}) {
   const ccs = context.document.body.contentControls;
-  ccs.load("items/tag,items/title");
+  ccs.load(hidden ? "items/tag,items/title,items/font/hidden" : "items/tag,items/title");
   await context.sync();
   const tabs = [];
   const dividers = new Map();
@@ -62,12 +66,12 @@ export async function readTabs(context) {
       let id = tag.slice(TAB_PREFIX.length);
       const dup = seen.has(id);
       seen.add(id);
-      const t = { id, name: cc.title || "Untitled tab", cc, dup };
+      const t = { id, name: cc.title || "Untitled tab", cc, dup, hidden: hidden ? cc.font.hidden : undefined };
       tabs.push(t);
       order.push({ kind: "tab", id, cc, t });
     } else if (tag.startsWith(DIV_PREFIX)) {
       const [id, variant] = tag.slice(DIV_PREFIX.length).split(":");
-      const d = { id, variant, cc, title: cc.title };
+      const d = { id, variant, cc, title: cc.title, hidden: hidden ? cc.font.hidden : undefined };
       order.push({ kind: "div", id, cc, d });
       if (!dividers.has(id)) dividers.set(id, []);
       dividers.get(id).push(d);
@@ -100,10 +104,13 @@ function insertDividerBefore(tabCc, id, name, first) {
  *  - a document with no tabs yet (wraps everything in "Tab 1")
  *  - copied tabs that share an id
  *  - missing, misplaced, stale or orphaned title pages
- * Returns the fresh structure.
+ * `renames` ({id: name}) renames tabs in the same round trips.
+ * Returns the fresh structure; `touched` lists tabs whose title page was (re)built.
  */
-export async function ensureStructure(context, { renames = {} } = {}) {
-  let s = await readTabs(context);
+export async function ensureStructure(context, { renames = {}, hidden = false } = {}) {
+  const read = () => readTabs(context, { hidden });
+  const touched = new Set();
+  let s = await read();
 
   if (s.tabs.length === 0) {
     const body = context.document.body;
@@ -127,10 +134,21 @@ export async function ensureStructure(context, { renames = {} } = {}) {
     }
     await context.sync();
     // Old title pages without content are removed below.
-    s = await readTabs(context);
+    s = await read();
   }
 
   let changed = false;
+
+  // Renames ride along with the next round trip (at the latest, the title page rebuild).
+  let renamed = false;
+  for (const t of s.tabs) {
+    const name = renames[t.id];
+    if (name != null && name !== t.name) {
+      t.cc.title = name;
+      t.name = name;
+      renamed = true;
+    }
+  }
 
   // Copies of a tab (e.g. copy/paste in Word) get their own id.
   for (const t of s.tabs) {
@@ -142,8 +160,8 @@ export async function ensureStructure(context, { renames = {} } = {}) {
   }
   if (changed) {
     await context.sync();
-    s = await readTabs(context);
-    changed = false;
+    s = await read();
+    changed = renamed = false;
   }
 
   const tabIds = new Set(s.tabs.map((t) => t.id));
@@ -158,8 +176,8 @@ export async function ensureStructure(context, { renames = {} } = {}) {
   }
   if (changed) {
     await context.sync();
-    s = await readTabs(context);
-    changed = false;
+    s = await read();
+    changed = renamed = false;
   }
 
   // Each tab needs its own, correct title page directly before it.
@@ -177,57 +195,61 @@ export async function ensureStructure(context, { renames = {} } = {}) {
     const existing = s.dividers.get(o.id);
     if (existing) existing.forEach((d) => deleteCc(d.cc));
     insertDividerBefore(o.cc, o.id, name, first);
+    touched.add(o.id);
     changed = true;
   }
   if (changed) {
     await context.sync();
-    s = await readTabs(context);
+    s = await read();
+  } else if (renamed) {
+    await context.sync();
   }
+  s.touched = [...touched];
   return s;
 }
 
 /**
  * Shows one tab (mode "single") or every tab (mode "all") by toggling hidden text.
- * Returns false if this version of Word can't hide text.
+ * `only` limits the work to some tabs. Parts already known to look right (read with
+ * readTabs(..., { hidden: true })) are left alone, since every change makes Word
+ * lay out the document again. `goTo` also moves the cursor to the start of that
+ * tab, in the same round trip. Returns false if this version of Word can't hide text.
  */
-export async function applyView(context, s, view, canHide, only = null) {
-  if (!canHide) return false;
+export async function applyView(context, s, view, canHide, only = null, { goTo = null } = {}) {
   const many = s.tabs.length > 1;
-  for (const t of s.tabs) {
-    if (only && !only.includes(t.id)) continue;
-    const show = view.mode === "all" || t.id === view.activeId;
-    t.cc.font.hidden = !show;
+  let queued = 0;
+  const set = (cc, hide, locked) => {
+    if (locked) cc.cannotEdit = false;
+    cc.font.hidden = hide;
     // The content range can leave out the final paragraph mark; include it.
-    t.cc.getRange("Whole").font.hidden = !show;
-    const divs = s.dividers.get(t.id) || [];
-    for (const d of divs) {
+    cc.getRange("Whole").font.hidden = hide;
+    if (locked) cc.cannotEdit = true;
+    queued++;
+  };
+  if (canHide) {
+    for (const t of s.tabs) {
+      if (only && !only.includes(t.id)) continue;
+      const show = view.mode === "all" || t.id === view.activeId;
+      if (t.hidden !== !show) set(t.cc, !show, false);
       const showDiv = view.mode === "all" && many;
-      d.cc.cannotEdit = false;
-      d.cc.font.hidden = !showDiv;
-      d.cc.getRange("Whole").font.hidden = !showDiv;
-      d.cc.cannotEdit = true;
+      for (const d of s.dividers.get(t.id) || []) if (d.hidden !== !showDiv) set(d.cc, !showDiv, true);
     }
   }
-  await context.sync();
-  return true;
+  const target = goTo && s.tabs.find((t) => t.id === goTo);
+  if (target) {
+    target.cc.getRange("Start").select();
+    queued++;
+  }
+  if (queued) await context.sync();
+  return canHide;
 }
 
-export async function addTab(context, name) {
-  const s = await readTabs(context);
+/** Adds a tab (with its title page, in one insert) after the last tab of `s`. */
+export async function addTab(context, s, name, id = newId()) {
   const last = s.tabs[s.tabs.length - 1];
-  const id = newId();
-  emptyParagraphNextTo(last.cc, "After").insertOoxml(pkg(contentSdt(id, name)), "Replace");
+  emptyParagraphNextTo(last.cc, "After").insertOoxml(pkg(dividerSdt(id, name, false) + contentSdt(id, name)), "Replace");
   await context.sync();
-  return id; // its title page is added by ensureStructure
-}
-
-export async function renameTab(context, id, name) {
-  const s = await readTabs(context);
-  const t = s.tabs.find((x) => x.id === id);
-  if (!t) return;
-  t.cc.title = name;
-  await context.sync();
-  await ensureStructure(context, { renames: { [id]: name } });
+  return id;
 }
 
 // Inserts a copy of a tab next to another control. Returns true only if the
@@ -239,7 +261,7 @@ async function insertCopy(context, anchorCc, where, ooxml, id) {
   return after.tabs.filter((x) => x.id === id).length >= 2;
 }
 
-export async function duplicateTab(context, id, name) {
+export async function duplicateTab(context, id, name, newTabId = newId()) {
   const s = await readTabs(context);
   const t = s.tabs.find((x) => x.id === id);
   if (!t) return null;
@@ -251,7 +273,6 @@ export async function duplicateTab(context, id, name) {
   const copies = after.tabs.filter((x) => x.id === id);
   if (copies.length < 2) return null;
   const copy = copies[copies.length - 1];
-  const newTabId = newId();
   copy.cc.tag = TAB_PREFIX + newTabId;
   copy.cc.title = name;
   await context.sync();

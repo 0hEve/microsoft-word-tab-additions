@@ -1,4 +1,4 @@
-/* global Word, Office, JSZip */
+/* global Word, Office */
 // The bridge between the panel and Word. The panel only talks to this object.
 
 import * as W from "./word.js";
@@ -7,6 +7,7 @@ import { span } from "./perf.js";
 
 const SETTINGS_ACTIVE = "wta.activeId";
 const SETTINGS_MODE = "wta.mode";
+const SETTINGS_TABS = "wta.tabs";
 
 function setting(key, value) {
   const s = Office.context.document.settings;
@@ -63,6 +64,23 @@ function getFile(type) {
   });
 }
 
+// JSZip is only needed for exports, so it is loaded the first time one runs.
+let jszip = null;
+export function loadJSZip() {
+  if (globalThis.JSZip) return Promise.resolve(globalThis.JSZip);
+  jszip ||= new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = "vendor/jszip.min.js";
+    el.onload = () => resolve(globalThis.JSZip);
+    el.onerror = () => {
+      jszip = null;
+      reject(new Error("Could not load the export helper."));
+    };
+    document.head.appendChild(el);
+  });
+  return jszip;
+}
+
 export function toBase64(bytes) {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -82,31 +100,62 @@ export function createWordBackend() {
   async function persist() {
     setting(SETTINGS_ACTIVE, view.activeId);
     setting(SETTINGS_MODE, view.mode);
+    // The tab list, so the panel can show it right away next time (see cached()).
+    setting(SETTINGS_TABS, tabs);
     // Reopen this panel automatically next time the document opens.
     setting("Office.AutoShowTaskpaneWithDocument", true);
     await saveSettings();
   }
 
-  // Re-reads the document, repairs it, and shows the right tab(s).
-  // `only` limits the show/hide work to a few tabs (fast tab switching).
-  async function sync(context, opts, only) {
-    const s = await span("ensureStructure", () => W.ensureStructure(context, opts));
-    const before = tabs.map((t) => t.id).join();
-    if (!s.tabs.some((t) => t.id === view.activeId)) view.activeId = s.tabs[0].id;
-    const sameTabs = before === s.tabs.map((t) => t.id).join();
-    await span("applyView", () => W.applyView(context, s, view, canHide, sameTabs ? only : null));
+  /**
+   * Re-reads the document, repairs it, and shows the right tab(s).
+   *  - only:   the tabs whose show/hide state may have changed (fast path). Used only
+   *            when the document has exactly the tabs in `expect` (default: the tabs
+   *            we knew before); otherwise every tab is checked.
+   *  - hidden: read the current show/hide state first and leave alone what is right.
+   *  - goTo:   also put the cursor in the active tab (same round trip).
+   *  - onRead: called with the tab list as soon as it is known, before the show/hide work.
+   */
+  async function sync(context, { renames, hidden = false, only = null, expect = null, goTo = false, onRead } = {}) {
+    // Reading hidden text needs the same Word version as hiding it.
+    const s = await span("ensureStructure", () => W.ensureStructure(context, { renames, hidden: hidden && canHide }));
+    const ids = s.tabs.map((t) => t.id);
+    const expected = (expect || tabs.map((t) => t.id)).join();
+    const hadMany = tabs.length > 1;
+    let limit = only && ids.join() === expected ? [...only, ...s.touched] : null;
+    if (!ids.includes(view.activeId)) {
+      view.activeId = ids[0];
+      limit = null;
+    }
+    // In "all" mode title pages show only when there are several tabs.
+    if (view.mode === "all" && hadMany !== ids.length > 1) limit = null;
     tabs = s.tabs.map((t) => ({ id: t.id, name: t.name }));
+    onRead?.(snapshot());
+    await span("applyView", () => W.applyView(context, s, view, canHide, limit, { goTo: goTo ? view.activeId : null }));
     return s;
   }
 
   const snapshot = () => ({ tabs: tabs.slice(), activeId: view.activeId, mode: view.mode, canHide });
+  const ids = () => tabs.map((t) => t.id);
+  // Show/hide work for switching from one tab to another.
+  const switching = (prev, next) => (view.mode === "single" ? [prev, next] : []);
 
   return {
     canHide,
+    newId: W.newId,
     _getFile: getFile,
-    load: () =>
+    /** The tab list saved with the document last time, to draw before Word answers. */
+    cached() {
+      const saved = setting(SETTINGS_TABS);
+      if (!Array.isArray(saved) || !saved.length) return null;
+      const list = saved.filter((t) => t && typeof t.id === "string").map((t) => ({ id: t.id, name: String(t.name || "Untitled tab") }));
+      if (!list.length) return null;
+      const activeId = list.some((t) => t.id === view.activeId) ? view.activeId : list[0].id;
+      return { tabs: list, activeId, mode: view.mode, canHide };
+    },
+    load: ({ onRead } = {}) =>
       span("load", async () => {
-        await span("word", () => Word.run((c) => sync(c)));
+        await span("word", () => Word.run((c) => sync(c, { hidden: true, onRead })));
         await span("persist", persist);
         return snapshot();
       }),
@@ -114,23 +163,21 @@ export function createWordBackend() {
       span("select", async () => {
         const prev = view.activeId;
         view.activeId = id;
-        await span("word", () =>
-          Word.run(async (c) => {
-            const s = await sync(c, undefined, view.mode === "single" ? [prev, id] : null);
-            await span("goToTab", () => W.goToTab(c, s, id));
-          })
-        );
+        await span("word", () => Word.run((c) => sync(c, { only: switching(prev, id), goTo: true })));
         await span("persist", persist);
         return snapshot();
       }),
-    add: (name) =>
+    add: (name, id = W.newId()) =>
       span("add", async () => {
         await span("word", () =>
           Word.run(async (c) => {
-            await span("ensureStructure", () => W.ensureStructure(c));
-            view.activeId = await span("addTab", () => W.addTab(c, name));
-            const s = await span("sync", () => sync(c));
-            await span("goToTab", () => W.goToTab(c, s, view.activeId));
+            let s = await span("readTabs", () => W.readTabs(c));
+            if (!s.tabs.length) s = await span("ensureStructure", () => W.ensureStructure(c));
+            const prev = view.activeId;
+            await span("addTab", () => W.addTab(c, s, name, id));
+            view.activeId = id;
+            const expect = [...s.tabs.map((t) => t.id), id];
+            await span("sync", () => sync(c, { only: switching(prev, id).concat(id), expect, goTo: true }));
           })
         );
         await span("persist", persist);
@@ -144,21 +191,20 @@ export function createWordBackend() {
       return null;
     },
     async rename(id, name) {
-      await Word.run(async (c) => {
-        await W.renameTab(c, id, name);
-        const s = await sync(c);
-        // Rebuilding the title page can move Word's cursor into hidden text.
-        if (view.mode === "single") await W.goToTab(c, s, view.activeId);
-      });
+      // Rebuilding the title page can move Word's cursor into hidden text, hence goTo.
+      await Word.run((c) => sync(c, { renames: { [id]: name }, only: [id], goTo: view.mode === "single" }));
+      await persist();
       return snapshot();
     },
-    async duplicate(id, name) {
+    async duplicate(id, name, copyId = W.newId()) {
       await Word.run(async (c) => {
         await W.ensureStructure(c);
-        const nid = await W.duplicateTab(c, id, name);
-        if (nid) view.activeId = nid;
-        const s = await sync(c);
-        await W.goToTab(c, s, view.activeId);
+        const prev = view.activeId;
+        const nid = await W.duplicateTab(c, id, name, copyId);
+        if (!nid) return sync(c, { goTo: true });
+        view.activeId = nid;
+        const expect = ids().flatMap((x) => (x === id ? [x, nid] : [x]));
+        await sync(c, { only: switching(prev, nid).concat(nid), expect, goTo: true });
       });
       await persist();
       return snapshot();
@@ -167,12 +213,9 @@ export function createWordBackend() {
       await Word.run(async (c) => {
         const idx = tabs.findIndex((t) => t.id === id);
         await W.deleteTab(c, id);
-        if (view.activeId === id) {
-          const rest = tabs.filter((t) => t.id !== id);
-          view.activeId = (rest[Math.min(idx, rest.length - 1)] || rest[0]).id;
-        }
-        const s = await sync(c);
-        await W.goToTab(c, s, view.activeId);
+        const rest = ids().filter((x) => x !== id);
+        if (view.activeId === id) view.activeId = rest[Math.min(idx, rest.length - 1)] || rest[0];
+        await sync(c, { only: [view.activeId], expect: rest, goTo: true });
       });
       await persist();
       return snapshot();
@@ -180,18 +223,18 @@ export function createWordBackend() {
     async move(id, toIndex) {
       await Word.run(async (c) => {
         await W.moveTab(c, id, toIndex);
-        const s = await sync(c);
-        await W.goToTab(c, s, view.activeId);
+        const expect = ids().filter((x) => x !== id);
+        expect.splice(toIndex, 0, id);
+        // The moved tab keeps its look; only rebuilt title pages need hiding.
+        await sync(c, { only: [], expect, goTo: true });
       });
+      await persist();
       return snapshot();
     },
     async setMode(mode) {
       if (!canHide) return snapshot();
       view.mode = mode;
-      await Word.run(async (c) => {
-        const s = await sync(c);
-        await W.goToTab(c, s, view.activeId);
-      });
+      await Word.run((c) => sync(c, { hidden: true, goTo: true }));
       await persist();
       return snapshot();
     },
@@ -199,7 +242,7 @@ export function createWordBackend() {
     async revealAll() {
       if (!canHide) return null;
       await Word.run(async (c) => {
-        const s = await W.ensureStructure(c);
+        const s = await W.ensureStructure(c, { hidden: true });
         await W.applyView(c, s, { mode: "all" }, canHide);
       });
       return null;
@@ -208,11 +251,11 @@ export function createWordBackend() {
     async poll() {
       let changed = false;
       await Word.run(async (c) => {
-        const s = await W.readTabs(c);
+        let s = await W.readTabs(c);
         const now = s.tabs.map((t) => t.id + "\u0000" + t.name).join("\u0001");
         const before = tabs.map((t) => t.id + "\u0000" + t.name).join("\u0001");
         if (now !== before || s.tabs.some((t) => t.dup) || s.tabs.length === 0) {
-          await sync(c);
+          s = await sync(c, { hidden: true });
           changed = true;
         }
         const at = await W.tabAtSelection(c);
@@ -223,10 +266,10 @@ export function createWordBackend() {
           }
         } else if (at !== view.activeId) {
           // Never let typing land in a hidden tab (or outside every tab): bring the cursor back.
-          const s = await W.readTabs(c);
           await W.goToTab(c, s, view.activeId);
         }
       });
+      if (changed) await persist();
       return changed ? snapshot() : null;
     },
     /**
@@ -242,7 +285,7 @@ export function createWordBackend() {
       // new Word document instead; save it from there (as .docx or PDF).
       if (isMac && canOpenNew) {
         const full = await getFile(Office.FileType.Compressed);
-        const bytes = await buildExportDocx(full, which, JSZip);
+        const bytes = await buildExportDocx(full, which, await loadJSZip());
         await Word.run(async (c) => {
           c.application.createDocument(toBase64(bytes)).open();
           await c.sync();
@@ -252,7 +295,7 @@ export function createWordBackend() {
 
       if (format === "docx") {
         const full = await getFile(Office.FileType.Compressed);
-        return { how: "download", bytes: await buildExportDocx(full, which, JSZip), filename };
+        return { how: "download", bytes: await buildExportDocx(full, which, await loadJSZip()), filename };
       }
 
       // PDF: show exactly what should be printed, let Word make the PDF, then put the view back.
@@ -266,7 +309,7 @@ export function createWordBackend() {
         return { how: "download", bytes, filename };
       } finally {
         Object.assign(view, saved);
-        await Word.run((c) => sync(c));
+        await Word.run((c) => sync(c, { hidden: true }));
       }
     },
     onSelectionChanged(cb) {

@@ -32,7 +32,8 @@ export function startApp(api, { root = document.getElementById("app"), platform 
   const scrim = $(".scrim", root);
 
   // ---- running work one step at a time -------------------------------------------------
-  function run(work, { quiet = false } = {}) {
+  // `undo` puts the panel back if the work fails (for changes the panel shows right away).
+  function run(work, { quiet = false, undo = null } = {}) {
     const label = (work.toString().match(/api\.(\w+)/) || [])[1] || "work";
     queue = queue.then(async () => {
       let t;
@@ -46,6 +47,10 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       } catch (e) {
         console.error(e);
         devlog("op", label, "FAILED", e && e.message, e && e.debugInfo && e.debugInfo.errorLocation);
+        if (undo) {
+          undo();
+          render();
+        }
         toast(friendlyError(e));
       } finally {
         clearTimeout(t);
@@ -122,6 +127,14 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     }
   }
 
+  // Shows a change in the list right away, while Word catches up; undone if Word fails.
+  function optimistic(change, work, opts = {}) {
+    const before = { tabs: state.tabs.map((t) => ({ ...t })), activeId: state.activeId };
+    change();
+    render();
+    return run(work, { ...opts, undo: () => Object.assign(state, before) });
+  }
+
   const actions = {
     select: (id) => {
       if (id === state.activeId && state.mode === "single") return;
@@ -129,12 +142,19 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       render();
       return run(() => api.select(id), { quiet: true });
     },
-    add: () =>
-      run(async () => {
-        // Word moves the keyboard to the new tab, ready for typing. Rename it any time
-        // with a double-click (Word doesn't let the panel keep the keyboard here).
-        return api.add(nextTabName());
-      }),
+    // Word moves the keyboard to the new tab, ready for typing. Rename it any time
+    // with a double-click (Word doesn't let the panel keep the keyboard here).
+    add: () => {
+      const name = nextTabName();
+      const id = api.newId();
+      return optimistic(
+        () => {
+          state.tabs = [...state.tabs, { id, name }];
+          state.activeId = id;
+        },
+        () => api.add(name, id)
+      );
+    },
     rename: (id) => {
       state.renamingId = id;
       render();
@@ -153,12 +173,30 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     },
     duplicate: (id) => {
       const t = state.tabs.find((x) => x.id === id);
-      run(() => api.duplicate(id, uniqueName(`Copy of ${t.name}`)));
+      const name = uniqueName(`Copy of ${t.name}`);
+      const copyId = api.newId();
+      optimistic(
+        () => {
+          const at = state.tabs.indexOf(t);
+          state.tabs = [...state.tabs.slice(0, at + 1), { id: copyId, name }, ...state.tabs.slice(at + 1)];
+          state.activeId = copyId;
+        },
+        () => api.duplicate(id, name, copyId)
+      );
     },
     remove: (id) => {
       const t = state.tabs.find((x) => x.id === id);
       if (state.tabs.length <= 1) return toast("A document needs at least one tab.");
-      confirmBox(`Delete “${t.name}”?`, "Delete", () => run(() => api.remove(id)));
+      confirmBox(`Delete “${t.name}”?`, "Delete", () =>
+        optimistic(
+          () => {
+            const idx = state.tabs.indexOf(t);
+            state.tabs = state.tabs.filter((x) => x.id !== id);
+            if (state.activeId === id) state.activeId = (state.tabs[Math.min(idx, state.tabs.length - 1)] || state.tabs[0]).id;
+          },
+          () => api.remove(id)
+        )
+      );
     },
     move: (id, toIndex) => {
       const from = state.tabs.findIndex((t) => t.id === id);
@@ -401,13 +439,18 @@ export function startApp(api, { root = document.getElementById("app"), platform 
   });
 
   if (platform) document.documentElement.dataset.platform = platform;
-  run(() => api.load());
+  // Draw the tabs saved with the document right away, then again as soon as Word
+  // has read them (before it finishes hiding the other tabs).
+  const cached = api.cached?.();
+  if (cached) apply(cached);
+  const load = () => api.load({ onRead: apply });
+  run(load);
 
   // Closing the panel shows the whole document (that is also what gets saved);
   // opening it again goes back to the tab you were on.
   function paneVisibility(mode) {
     if (mode === "Hidden") run(() => api.revealAll(), { quiet: true });
-    else run(() => retry(() => api.load()), { quiet: true });
+    else run(() => retry(load), { quiet: true });
   }
   return { state, actions, paneVisibility };
 }
