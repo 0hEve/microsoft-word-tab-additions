@@ -138,9 +138,13 @@ const EXPS = {
   },
 };
 
+/* global Office */
+const lines = [];
 const rlog = (msg) => {
+  lines.push(String(msg));
   try {
-    fetch("http://127.0.0.1:8765/log", { method: "POST", body: String(msg), mode: "no-cors" }).catch(() => {});
+    Office.context.document.settings.set("wta.debug", lines.join("\n"));
+    Office.context.document.settings.saveAsync(() => {});
   } catch (e) {
     /* ignore */
   }
