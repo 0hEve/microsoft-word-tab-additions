@@ -23,7 +23,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PAT
 const shot = async (file, { theme, html = "panel.html", w = 300, h = 360, act } = {}) => {
   const page = await browser.newPage({ viewport: { width: w, height: h }, deviceScaleFactor: 2, colorScheme: theme || "light" });
   await page.goto(base + html + (theme ? `?theme=${theme}` : ""));
-  await page.waitForSelector(".tab");
+  await page.waitForSelector(".tab", { state: "attached" });
   if (act) await act(page);
   await page.waitForTimeout(250);
   await page.screenshot({ path: `docs/images/${file}` });
@@ -41,13 +41,6 @@ const rename = async (p) => {
   await p.keyboard.press("Meta+A");
   await p.keyboard.type("Meeting notes – March");
 };
-const drag = async (p) => {
-  const b = await p.locator('.tab[data-id="t4"]').boundingBox();
-  await p.mouse.move(b.x + 60, b.y + b.height / 2);
-  await p.mouse.down();
-  await p.mouse.move(b.x + 60, b.y - 20, { steps: 4 });
-  await p.mouse.move(b.x + 60, b.y - 52, { steps: 6 });
-};
 
 await shot("panel-light.png", { theme: "light" });
 await shot("panel-dark.png", { theme: "dark" });
@@ -55,6 +48,6 @@ await shot("tab-menu-light.png", { theme: "light", act: openTabMenu, h: 400 });
 await shot("tab-menu-dark.png", { theme: "dark", act: openTabMenu, h: 400 });
 await shot("doc-menu-light.png", { theme: "light", act: openDocMenu, h: 260 });
 await shot("rename-light.png", { theme: "light", act: rename, h: 260 });
-await shot("drag-light.png", { theme: "light", act: drag, h: 260 });
+await shot("export-all-pages.png", { html: "pages.html", w: 1012, h: 260 });
 await browser.close();
 server.close();
