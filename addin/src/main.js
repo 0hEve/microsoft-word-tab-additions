@@ -9,6 +9,10 @@ Office.onReady((info) => {
     document.getElementById("app").textContent = "This add-in works in Microsoft Word.";
     return;
   }
+  if (new URLSearchParams(location.search).get("selftest") === "exp") {
+    import("./experiments.js").then((m) => m.runExperiments());
+    return;
+  }
   const api = createWordBackend();
   const app = startApp(api, { platform: String(Office.context.platform || "") });
   if (new URLSearchParams(location.search).has("selftest")) {

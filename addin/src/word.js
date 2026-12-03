@@ -21,7 +21,7 @@ function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function pkg(bodyXml) {
+export function pkg(bodyXml) {
   return `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">
 <pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml"><pkg:xmlData>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>
@@ -35,7 +35,7 @@ function pkg(bodyXml) {
 // before"), because Word ignores hidden page-break runs but not hidden
 // "page break before" settings. The first tab gets no leading break, so the
 // document does not start with a blank page.
-function dividerSdt(id, name, first) {
+export function dividerSdt(id, name, first) {
   const br = `<w:r><w:br w:type="page"/></w:r>`;
   return `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${DIV_PREFIX}${id}:${first ? "f" : "n"}"/><w:lock w:val="contentLocked"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent>` +
     `<w:p><w:pPr><w:spacing w:before="0" w:after="0"/><w:ind w:left="0" w:firstLine="0"/><w:jc w:val="left"/></w:pPr>${first ? "" : br}` +
@@ -43,7 +43,7 @@ function dividerSdt(id, name, first) {
     `</w:sdtContent></w:sdt>`;
 }
 
-function contentSdt(id, name) {
+export function contentSdt(id, name) {
   return `<w:sdt><w:sdtPr><w:alias w:val="${esc(name)}"/><w:tag w:val="${TAB_PREFIX}${id}"/><w15:appearance w15:val="hidden"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>`;
 }
 
