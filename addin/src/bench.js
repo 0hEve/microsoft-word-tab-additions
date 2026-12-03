@@ -32,7 +32,7 @@ function loadTimeline() {
   const nav = performance.getEntriesByType("navigation")[0];
   const resources = performance
     .getEntriesByType("resource")
-    .filter((e) => e.startTime < (marks["tabs-shown"] ?? Infinity))
+    .filter((e) => e.startTime < (marks["tabs-shown"] ?? Infinity) && !/bench/.test(e.name))
     .map((e) => ({
       name: new URL(e.name, location.href).pathname,
       start: round(e.startTime),
