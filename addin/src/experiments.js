@@ -138,7 +138,18 @@ const EXPS = {
   },
 };
 
+const rlog = (msg) => {
+  try {
+    fetch("http://127.0.0.1:8765/log", { method: "POST", body: String(msg), mode: "no-cors" }).catch(() => {});
+  } catch (e) {
+    /* ignore */
+  }
+};
+
 export async function runExperiments() {
+  rlog("start " + navigator.userAgent);
+  window.addEventListener("error", (e) => rlog("error " + e.message));
+  window.addEventListener("unhandledrejection", (e) => rlog("rejection " + (e.reason && e.reason.message)));
   const out = [];
   for (const [name, fn] of Object.entries(EXPS)) {
     let r = "";
@@ -151,6 +162,7 @@ export async function runExperiments() {
       r = "ERR " + (e.message || e) + " " + JSON.stringify(e.debugInfo || {}).slice(0, 200);
     }
     out.push(name + ": " + r);
+    rlog(name + ": " + r);
   }
   await Word.run(async (c) => {
     c.document.body.clear();
