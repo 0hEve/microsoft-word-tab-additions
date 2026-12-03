@@ -61,3 +61,27 @@ test("builds a real .docx and drops add-in parts", async () => {
   assert.doesNotMatch(await out.file("[Content_Types].xml").async("string"), /webextension/);
   assert.match(await out.file("word/document.xml").async("string"), /alpha text/);
 });
+
+test("exports drop the add-in's stored tabs and tab list, keep other custom XML", async () => {
+  const zip = new JSZip();
+  zip.file("[Content_Types].xml", `<Types><Override PartName="/customXml/itemProps1.xml" ContentType="p"/><Override PartName="/customXml/itemProps2.xml" ContentType="p"/><Override PartName="/word/document.xml" ContentType="y"/></Types>`);
+  zip.file("_rels/.rels", `<Relationships><Relationship Id="r2" Type="officeDocument" Target="word/document.xml"/></Relationships>`);
+  zip.file("word/_rels/document.xml.rels", `<Relationships><Relationship Id="c1" Type="customXml" Target="../customXml/item1.xml"/><Relationship Id="c2" Type="customXml" Target="../customXml/item2.xml"/></Relationships>`);
+  zip.file("word/document.xml", doc);
+  zip.file("customXml/item1.xml", `<tabs xmlns="urn:wordtabadditions:index:1"><t id="a" name="A"/></tabs>`);
+  zip.file("customXml/itemProps1.xml", "<p/>");
+  zip.file("customXml/_rels/item1.xml.rels", "<r/>");
+  zip.file("customXml/item2.xml", `<other xmlns="urn:someone-else"/>`);
+  zip.file("customXml/itemProps2.xml", "<p/>");
+  const out = await JSZip.loadAsync(await buildExportDocx(await zip.generateAsync({ type: "uint8array" }), "all", JSZip));
+  assert.equal(out.file("customXml/item1.xml"), null);
+  assert.equal(out.file("customXml/itemProps1.xml"), null);
+  assert.equal(out.file("customXml/_rels/item1.xml.rels"), null);
+  assert.ok(out.file("customXml/item2.xml"), "someone else's part stays");
+  const rels = await out.file("word/_rels/document.xml.rels").async("string");
+  assert.doesNotMatch(rels, /item1\.xml/);
+  assert.match(rels, /item2\.xml/);
+  const types = await out.file("[Content_Types].xml").async("string");
+  assert.doesNotMatch(types, /itemProps1/);
+  assert.match(types, /itemProps2/);
+});
