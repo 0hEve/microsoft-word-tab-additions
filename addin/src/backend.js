@@ -3,6 +3,7 @@
 
 import * as W from "./word.js";
 import { buildExportDocx } from "./docx.js";
+import { span } from "./perf.js";
 
 const SETTINGS_ACTIVE = "wta.activeId";
 const SETTINGS_MODE = "wta.mode";
@@ -89,11 +90,11 @@ export function createWordBackend() {
   // Re-reads the document, repairs it, and shows the right tab(s).
   // `only` limits the show/hide work to a few tabs (fast tab switching).
   async function sync(context, opts, only) {
-    const s = await W.ensureStructure(context, opts);
+    const s = await span("ensureStructure", () => W.ensureStructure(context, opts));
     const before = tabs.map((t) => t.id).join();
     if (!s.tabs.some((t) => t.id === view.activeId)) view.activeId = s.tabs[0].id;
     const sameTabs = before === s.tabs.map((t) => t.id).join();
-    await W.applyView(context, s, view, canHide, sameTabs ? only : null);
+    await span("applyView", () => W.applyView(context, s, view, canHide, sameTabs ? only : null));
     tabs = s.tabs.map((t) => ({ id: t.id, name: t.name }));
     return s;
   }
@@ -103,31 +104,38 @@ export function createWordBackend() {
   return {
     canHide,
     _getFile: getFile,
-    async load() {
-      await Word.run((c) => sync(c));
-      await persist();
-      return snapshot();
-    },
-    async select(id) {
-      const prev = view.activeId;
-      view.activeId = id;
-      await Word.run(async (c) => {
-        const s = await sync(c, undefined, view.mode === "single" ? [prev, id] : null);
-        await W.goToTab(c, s, id);
-      });
-      await persist();
-      return snapshot();
-    },
-    async add(name) {
-      await Word.run(async (c) => {
-        await W.ensureStructure(c);
-        view.activeId = await W.addTab(c, name);
-        const s = await sync(c);
-        await W.goToTab(c, s, view.activeId);
-      });
-      await persist();
-      return snapshot();
-    },
+    load: () =>
+      span("load", async () => {
+        await span("word", () => Word.run((c) => sync(c)));
+        await span("persist", persist);
+        return snapshot();
+      }),
+    select: (id) =>
+      span("select", async () => {
+        const prev = view.activeId;
+        view.activeId = id;
+        await span("word", () =>
+          Word.run(async (c) => {
+            const s = await sync(c, undefined, view.mode === "single" ? [prev, id] : null);
+            await span("goToTab", () => W.goToTab(c, s, id));
+          })
+        );
+        await span("persist", persist);
+        return snapshot();
+      }),
+    add: (name) =>
+      span("add", async () => {
+        await span("word", () =>
+          Word.run(async (c) => {
+            await span("ensureStructure", () => W.ensureStructure(c));
+            view.activeId = await span("addTab", () => W.addTab(c, name));
+            const s = await span("sync", () => sync(c));
+            await span("goToTab", () => W.goToTab(c, s, view.activeId));
+          })
+        );
+        await span("persist", persist);
+        return snapshot();
+      }),
     async focus(id) {
       await Word.run(async (c) => {
         const s = await W.readTabs(c);
