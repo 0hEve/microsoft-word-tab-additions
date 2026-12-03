@@ -113,6 +113,7 @@ export async function runSelfTest(api) {
     await new Promise((r) => setTimeout(r, 1500));
     return "fired";
   });
+  await step("export Beta via new window", async () => (await api.exportAs(byName(snap, "Beta").id, "docx")).how);
   await step("structure", () =>
     Word.run(async (c) => {
       const ccs = c.document.body.contentControls;
