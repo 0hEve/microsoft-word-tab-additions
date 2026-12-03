@@ -108,9 +108,13 @@ export async function ensureStructure(context, { renames = {} } = {}) {
   if (s.tabs.length === 0) {
     const body = context.document.body;
     const ox = body.getOoxml();
+    body.load("text");
     await context.sync();
     const inner = ox.value.slice(ox.value.indexOf("<w:body>"), ox.value.indexOf("</w:body>"));
-    const blank = !/<w:(t|tbl|drawing|pict|object|sdt|fldSimple|instrText)[ >]/.test(inner) && (inner.match(/<w:p[ >\/]/g) || []).length <= 1;
+    const blank =
+      body.text.trim() === "" &&
+      !/<w:(tbl|drawing|pict|object|sdt|vanish|fldSimple|instrText)\b/.test(inner) &&
+      (inner.match(/<w:p\b/g) || []).length <= 2;
     if (blank) {
       // An empty document: put in an empty tab (wrapping nothing would show Word's
       // "Click or tap here to enter text" placeholder).
