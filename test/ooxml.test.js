@@ -105,3 +105,14 @@ test("a title page pulled into a paragraph does not split the page", async () =>
   assert.match(a, /typed before[\s\S]*a text[\s\S]*after/);
   assert.doesNotMatch(a, /wta:/);
 });
+
+test("a picture between tabs (no text) is kept with the tab before it", async () => {
+  const { outsideText } = await import("../addin/src/ooxml.js");
+  const p = (t) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+  const doc = (inner) => `<w:document><w:body>${inner}<w:sectPr/></w:body></w:document>`;
+  const tab = (id, inner) => `<w:sdt><w:sdtPr><w:tag w:val="wta:tab:${id}"/></w:sdtPr><w:sdtContent>${inner}</w:sdtContent></w:sdt>`;
+  const pic = `<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>`;
+  const out = outsideText(doc(tab("a", p("a")) + pic + tab("b", p("b")) + "<w:p/>"), new Map([["a", doc(p("a") + "<w:p/>")], ["b", doc(p("b") + "<w:p/>")]]));
+  assert.deepEqual([...out.keys()], ["a"]);
+  assert.match(splitBody(out.get("a")).content, /a<\/w:t>[\s\S]*<w:drawing>/);
+});

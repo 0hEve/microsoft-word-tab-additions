@@ -341,7 +341,14 @@ export function createWordBackend() {
         }
         return { how: "download", bytes: await getFile(Office.FileType.Pdf), filename };
       } finally {
-        if (canHide) await Word.run((c) => sync(c));
+        // Back to the view from before the export (not the page-following sync():
+        // the exported tab is on the page now, but it is not the tab you are in).
+        if (canHide)
+          await Word.run(async (c) => {
+            const m = await model(c);
+            await apply(c, m);
+            remember(m);
+          });
       }
     },
     onSelectionChanged(cb) {

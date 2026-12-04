@@ -442,10 +442,10 @@ async function render(context, m, target, cursor) {
     if (m.useParts) body.load("text");
   } else {
     for (const t of m.s.tabs) fromPage.set(t.id, t.cc.getRange("Whole").getOoxml());
-    // To notice text outside the tab markers (typed or pasted between them).
-    body.load("text");
-    for (const o of m.s.order) o.cc.load("text");
   }
+  // Every tab on the page: the whole page too, for anything outside the tab
+  // markers (typed or pasted between them: text, pictures, tables).
+  const whole = m.layout !== "single" && m.s.tabs.length ? body.getOoxml() : null;
   const need = target === "all" ? m.order.map((e) => e.id) : [target];
   const fromStore = new Map();
   for (const id of need) {
@@ -464,17 +464,12 @@ async function render(context, m, target, cursor) {
   for (const [id, s] of m.pending) if (!content.has(id)) content.set(id, s);
   for (const [id, r] of fromStore) content.set(id, parseStore(r.value).stored);
   const restore = new Map(content);
-  if (m.layout !== "single" && m.s.tabs.length) {
-    const letters = (t) => (t || "").replace(/[\s\f\u000b]/g, "").length;
-    if (letters(body.text) > m.s.order.reduce((n, o) => n + letters(o.cc.text), 0)) {
-      // Text outside the markers goes with the tab before it, so nothing is lost.
-      const ox = body.getOoxml();
-      await context.sync();
-      for (const [id, s] of outsideText(ox.value, content)) {
-        if (!wellFormed(s)) continue; // keep the tab as it is rather than risk it
-        content.set(id, s);
-        if (m.order.some((e) => e.id === id)) toStore.set(id, s);
-      }
+  if (whole) {
+    // Content outside the markers goes with the tab before it, so nothing is lost.
+    for (const [id, s] of outsideText(whole.value, content)) {
+      if (!wellFormed(s)) continue; // keep the tab as it is rather than risk it
+      content.set(id, s);
+      if (m.order.some((e) => e.id === id)) toStore.set(id, s);
     }
   }
 
