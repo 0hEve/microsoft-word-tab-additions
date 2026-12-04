@@ -1,0 +1,118 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph } from "../addin/src/ooxml.js";
+import { findSdts } from "../addin/src/docx.js";
+
+// A real package from Word for Mac's body.getOoxml(): two paragraphs, a table,
+// and a page marker bookmark (_wta_abc) at the start.
+const sample = fs.readFileSync(new URL("./fixtures/body-ooxml.xml", import.meta.url), "utf8");
+
+test("splits a Word package at the body and puts it back together", () => {
+  const b = splitBody(sample);
+  assert.match(b.content, /^<w:p /);
+  assert.match(b.sectPr, /^<w:sectPr [\s\S]*<\/w:sectPr>$/);
+  assert.equal(joinBody(b), sample);
+});
+
+test("a section break inside the text is not the body's section", () => {
+  const pkg = `<w:document><w:body><w:p><w:pPr><w:sectPr><w:pgSz/></w:sectPr></w:pPr></w:p><w:p/><w:sectPr><w:sectPrChange><w:sectPr/></w:sectPrChange></w:sectPr></w:body></w:document>`;
+  const b = splitBody(pkg);
+  assert.equal(b.content, "<w:p><w:pPr><w:sectPr><w:pgSz/></w:sectPr></w:pPr></w:p><w:p/>");
+  assert.equal(b.sectPr, "<w:sectPr><w:sectPrChange><w:sectPr/></w:sectPrChange></w:sectPr>");
+  const noSect = splitBody(`<w:document><w:body><w:p/></w:body></w:document>`);
+  assert.equal(noSect.content, "<w:p/>");
+  assert.equal(noSect.sectPr, "");
+});
+
+test("removes page markers but keeps the user's bookmarks", () => {
+  const xml = `<w:p><w:bookmarkStart w:id="0" w:name="_wta_abc"/><w:bookmarkEnd w:id="0"/><w:bookmarkStart w:id="1" w:name="mine"/><w:r><w:t>x</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>`;
+  assert.equal(stripMarkers(xml), `<w:p><w:bookmarkStart w:id="1" w:name="mine"/><w:r><w:t>x</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>`);
+  assert.doesNotMatch(toStored(sample), /_wta_/);
+});
+
+test("unwraps tab markers, drops title pages, keeps the user's content controls", () => {
+  const xml =
+    `<w:sdt><w:sdtPr><w:tag w:val="wta:div:a:f"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>Title</w:t></w:r></w:p></w:sdtContent></w:sdt>` +
+    `<w:sdt><w:sdtPr><w:tag w:val="wta:tab:a"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>one</w:t></w:r></w:p>` +
+    `<w:sdt><w:sdtPr><w:tag w:val="mine"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt>` +
+    `<w:sdt><w:sdtPr><w:tag w:val="wta:tab:b"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>pasted</w:t></w:r></w:p></w:sdtContent></w:sdt>` +
+    `</w:sdtContent></w:sdt>`;
+  const out = unwrapOurs(xml);
+  assert.doesNotMatch(out, /wta:|Title/);
+  assert.match(out, /one[\s\S]*mine[\s\S]*pasted/);
+});
+
+test("wraps a stored tab for the all-tabs page, without section properties", () => {
+  const stored = toStored(sample);
+  const w = wrapped(stored, "abc", "Notes & more", { first: false });
+  const b = splitBody(w);
+  assert.equal(b.sectPr, "");
+  const sdts = findSdts(b.content).map((s) => s.tag);
+  assert.deepEqual(sdts, ["wta:div:abc:n", "wta:tab:abc"]);
+  assert.match(b.content, /Notes &amp; more/);
+  assert.match(b.content, /Hello bold[\s\S]*<w:tbl>[\s\S]*<\/w:tbl>/);
+  // The package keeps its other parts (styles, theme...).
+  assert.equal(w.length > 40000, true);
+  // No title page for the first tab of a single-tab page.
+  assert.deepEqual(findSdts(splitBody(wrapped(stored, "abc", "x", null)).content).map((s) => s.tag), ["wta:tab:abc"]);
+});
+
+test("an empty tab still gets a paragraph", () => {
+  const empty = `<w:document><w:body><w:sectPr/></w:body></w:document>`;
+  assert.equal(splitBody(forBody(empty)).content, "<w:p/>");
+  assert.match(splitBody(wrapped(empty, "x", "X", null)).content, /<w:sdtContent><w:p\/><\/w:sdtContent>/);
+});
+
+test("drops only the extra empty paragraph Word adds at the end, never a section break or text", () => {
+  assert.equal(dropLastEmptyParagraph(`<w:p><w:r><w:t>a</w:t></w:r></w:p><w:p w14:paraId="1"/>`), `<w:p><w:r><w:t>a</w:t></w:r></w:p>`);
+  assert.equal(dropLastEmptyParagraph(`<w:p/><w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:p>`), `<w:p/>`);
+  const sect = `<w:p><w:pPr><w:sectPr/></w:pPr></w:p>`;
+  assert.equal(dropLastEmptyParagraph(sect), sect);
+  const text = `<w:p><w:r><w:t>a</w:t></w:r></w:p>`;
+  assert.equal(dropLastEmptyParagraph(text), text);
+});
+
+test("text outside the tab markers goes with the tab before it (or the first tab)", async () => {
+  const { outsideText } = await import("../addin/src/ooxml.js");
+  const p = (t) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+  const sdt = (tag, inner) => `<w:sdt><w:sdtPr><w:tag w:val="${tag}"/></w:sdtPr><w:sdtContent>${inner}</w:sdtContent></w:sdt>`;
+  const doc = (inner) => `<w:document><w:body>${inner}<w:sectPr/></w:body></w:document>`;
+  const page = doc(p("before all") + sdt("wta:div:a:f", p("A")) + sdt("wta:tab:a", p("a text")) + p("typed between") + sdt("wta:div:b:n", p("B")) + sdt("wta:tab:b", p("b text")) + "<w:p/>");
+  const content = new Map([
+    ["a", doc(p("a text") + "<w:p/>")],
+    ["b", doc(p("b text") + "<w:p/>")],
+  ]);
+  const out = outsideText(page, content);
+  assert.deepEqual([...out.keys()], ["a"]);
+  const a = splitBody(out.get("a")).content;
+  assert.match(a, /before all[\s\S]*a text[\s\S]*typed between/);
+  assert.doesNotMatch(a, /wta:|>A<|>B</);
+  // Nothing outside (only the empty last paragraph): nothing to add.
+  assert.equal(outsideText(doc(sdt("wta:tab:a", p("a text")) + "<w:p/>"), content).size, 0);
+});
+
+test("a title page pulled into a paragraph does not split the page", async () => {
+  const { outsideText } = await import("../addin/src/ooxml.js");
+  const p = (t) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+  const doc = (inner) => `<w:document><w:body>${inner}<w:sectPr/></w:body></w:document>`;
+  const inlineDiv = `<w:p><w:pPr><w:spacing w:after="0"/></w:pPr><w:sdt><w:sdtPr><w:tag w:val="wta:div:a:f"/></w:sdtPr><w:sdtContent><w:r><w:t>A</w:t></w:r></w:sdtContent></w:sdt></w:p>`;
+  const page = doc(p("typed before") + inlineDiv + `<w:sdt><w:sdtPr><w:tag w:val="wta:tab:a"/></w:sdtPr><w:sdtContent>${p("a text")}</w:sdtContent></w:sdt>` + p("after"));
+  const out = outsideText(page, new Map([["a", doc(p("a text") + "<w:p/>")]]));
+  const a = splitBody(out.get("a")).content;
+  // Whole paragraphs only: as many opened as closed.
+  assert.equal((a.match(/<w:p>|<w:p [^>]*[^/]>/g) || []).length, (a.match(/<\/w:p>/g) || []).length);
+  assert.match(a, /typed before[\s\S]*a text[\s\S]*after/);
+  assert.doesNotMatch(a, /wta:/);
+});
+
+test("a picture between tabs (no text) is kept with the tab before it", async () => {
+  const { outsideText } = await import("../addin/src/ooxml.js");
+  const p = (t) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+  const doc = (inner) => `<w:document><w:body>${inner}<w:sectPr/></w:body></w:document>`;
+  const tab = (id, inner) => `<w:sdt><w:sdtPr><w:tag w:val="wta:tab:${id}"/></w:sdtPr><w:sdtContent>${inner}</w:sdtContent></w:sdt>`;
+  const pic = `<w:p><w:r><w:drawing><wp:inline/></w:drawing></w:r></w:p>`;
+  const out = outsideText(doc(tab("a", p("a")) + pic + tab("b", p("b")) + "<w:p/>"), new Map([["a", doc(p("a") + "<w:p/>")], ["b", doc(p("b") + "<w:p/>")]]));
+  assert.deepEqual([...out.keys()], ["a"]);
+  assert.match(splitBody(out.get("a")).content, /a<\/w:t>[\s\S]*<w:drawing>/);
+});

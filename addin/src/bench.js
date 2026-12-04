@@ -50,14 +50,40 @@ function loadTimeline() {
   };
 }
 
+export const benchConfig = async () => {
+  try {
+    return await (await fetch("api/bench/config", { cache: "no-store" })).json();
+  } catch (e) {
+    return {};
+  }
+};
+
+// Developer experiments (`npm run bench -- --script file.js`).
+async function runScript(api, app) {
+  const result = { ok: true, errors: [] };
+  const osa = async (src) => {
+    const r = await fetch("api/bench/osa", { method: "POST", body: src });
+    const text = await r.text();
+    if (!r.ok) throw new Error(text);
+    return text;
+  };
+  const lines = [];
+  const log = (...xs) => lines.push(xs.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" "));
+  try {
+    const mod = await import(new URL("api/bench/script.js?t=" + Date.now(), location.href).href);
+    result.script = { value: await mod.default({ api, app, osa, log, sleep }), log: lines };
+  } catch (e) {
+    result.ok = false;
+    result.script = { log: lines };
+    result.errors.push(String((e && e.stack) || e));
+  }
+  await fetch("api/bench/result", { method: "POST", body: JSON.stringify(result) }).catch(() => {});
+}
+
 export async function runBench(api, app) {
   const result = { ok: true, errors: [], startedAt: performance.timeOrigin };
-  let cfg = { adds: 5, selects: 4, gapMs: 1200 };
-  try {
-    cfg = { ...cfg, ...(await (await fetch("api/bench/config", { cache: "no-store" })).json()) };
-  } catch (e) {
-    /* defaults */
-  }
+  let cfg = { adds: 5, selects: 4, gapMs: 1200, ...(await benchConfig()) };
+  if (cfg.script) return runScript(api, app);
   if (cfg.selftest) {
     // Run the full self-test on this checkout's code instead of measuring.
     try {

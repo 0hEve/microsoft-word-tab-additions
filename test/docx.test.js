@@ -85,3 +85,12 @@ test("exports drop the add-in's stored tabs and tab list, keep other custom XML"
   assert.doesNotMatch(types, /itemProps1/);
   assert.match(types, /itemProps2/);
 });
+
+test("page export keeps the tab's content and drops page markers and stray title pages", () => {
+  const xml = body(`<w:p><w:bookmarkStart w:id="3" w:name="_wta_abc"/><w:bookmarkEnd w:id="3"/><w:bookmarkStart w:id="4" w:name="keep"/><w:r><w:t>page text</w:t></w:r><w:bookmarkEnd w:id="4"/></w:p>` + div("x", "Pasted title", false, false) + tab("x", "pasted tab", false));
+  const out = rewriteDocumentXml(xml, "page");
+  assert.match(out, /page text/);
+  assert.match(out, /pasted tab/);
+  assert.match(out, /w:name="keep"/);
+  assert.doesNotMatch(out, /_wta_|wta:|Pasted title/);
+});
