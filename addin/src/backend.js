@@ -97,6 +97,11 @@ export function createWordBackend() {
     activeId: setting(SETTINGS_ACTIVE) || null,
   };
   let tabs = [];
+  // Undo in Word can put an earlier page back: it undoes the add-in's changes to
+  // the page, but not its stored copies. So the session remembers what it swapped
+  // (and deleted), to tell which tab the page is.
+  let deleted = []; // { id, name, index }
+  let swaps = []; // { from, fromText, to, toText }: one tab's page replaced by another's
 
   async function persist() {
     setting(SETTINGS_ACTIVE, view.activeId);
@@ -108,37 +113,92 @@ export function createWordBackend() {
     await saveSettings();
   }
 
+  const marked = (marks, id) => marks.some((n) => n.toLowerCase() === W.markerName(id).toLowerCase());
+  // Undo brought back the page of a deleted tab: it is a tab again.
+  const revive = (m, d) => {
+    m.order.splice(Math.min(d.index, m.order.length), 0, { id: d.id, name: d.name });
+    m.pageId = d.id;
+    m.pageMarked = marked(m.marks, d.id);
+    deleted = deleted.filter((x) => x !== d);
+  };
+  // Which tab is on the page, after Undo: its bookmark says so; without one, a
+  // page that is exactly what a recent swap took off is that swap undone.
+  const undone = (marks, text, onPage) => {
+    const gone = deleted.find((d) => marked(marks, d.id));
+    if (gone && !tabs.some((t) => t.id !== gone.id && marked(marks, t.id))) return { gone };
+    if (marks.length) return null;
+    const last = swaps[swaps.length - 1];
+    if (last && last.to === onPage && text === last.fromText && last.fromText !== last.toText) return { swap: last };
+    return null;
+  };
+  const resolve = (m) => {
+    if (m.layout !== "single" || !canHide) return;
+    const u = undone(m.marks, m.pageText, m.pageId);
+    if (!u) return;
+    if (u.swap) {
+      swaps.pop();
+      const d = deleted.find((x) => x.id === u.swap.from);
+      if (m.order.some((e) => e.id === u.swap.from)) {
+        m.pageId = u.swap.from;
+        m.pageMarked = false;
+      } else if (d) revive(m, d);
+      else return;
+    } else revive(m, u.gone);
+    if (view.mode !== "all") view.activeId = m.pageId;
+  };
+  const model = (c) =>
+    span("ensureModel", async () => {
+      const m = await W.ensureModel(c, { useParts: canHide, activeId: view.activeId });
+      resolve(m);
+      return m;
+    });
+  const apply = (c, m, opts) =>
+    span("applyView", async () => {
+      const swap = await W.applyView(c, m, view, opts);
+      if (swap) swaps = [...swaps.slice(-19), swap];
+    });
+  const remember = (m) => {
+    tabs = m.order.map((t) => ({ id: t.id, name: t.name }));
+    if (!m.order.some((t) => t.id === view.activeId)) view.activeId = m.order[0].id;
+  };
+
   // Re-reads the document, repairs it, and puts the right tab(s) on the page.
   // `onRead` gets the tab list as soon as it is known, before the page is changed.
-  async function sync(context, { onRead } = {}) {
-    const m = await span("ensureModel", () => W.ensureModel(context, { useParts: canHide, activeId: view.activeId }));
-    if (!m.order.some((t) => t.id === view.activeId)) view.activeId = m.order[0].id;
-    tabs = m.order.map((t) => ({ id: t.id, name: t.name }));
+  async function sync(context, { onRead, cursor = false } = {}) {
+    const m = await model(context);
+    // One tab on the page: that is the tab you are in.
+    if (view.mode !== "all" && m.layout === "single") view.activeId = m.pageId;
+    remember(m);
     onRead?.(snapshot());
-    await span("applyView", () => W.applyView(context, m, view));
+    await apply(context, m, { cursor });
+    remember(m);
     return m;
   }
-
-  const model = (c) => W.ensureModel(c, { useParts: canHide, activeId: view.activeId });
 
   // Tab operations move content between the page and stored copies, so they must
   // never overlap (e.g. a startup load and a click): run them one at a time.
   let chain = Promise.resolve();
-  let busy = 0;
   const exclusive = (fn) => {
-    const r = chain.then(async () => {
-      busy++;
-      try {
-        return await fn();
-      } finally {
-        busy--;
-      }
-    });
+    const r = chain.then(fn);
     chain = r.catch(() => {});
     return r;
   };
 
   const snapshot = () => ({ tabs: tabs.slice(), activeId: view.activeId, mode: view.mode, canHide });
+
+  // Runs a change to the tab list in Word, then remembers the result.
+  const change = (name, fn) =>
+    span(name, async () => {
+      await span("word", () =>
+        Word.run(async (c) => {
+          const m = await model(c);
+          await fn(c, m);
+          remember(m);
+        })
+      );
+      await span("persist", persist);
+      return snapshot();
+    });
 
   const api = {
     canHide,
@@ -160,88 +220,48 @@ export function createWordBackend() {
         return snapshot();
       }),
     select: (id) =>
-      span("select", async () => {
+      change("select", async (c, m) => {
         view.activeId = id;
-        await span("word", () =>
-          Word.run(async (c) => {
-            await sync(c);
-            await span("goToTab", () => W.goToTab(c, id));
-          })
-        );
-        await span("persist", persist);
-        return snapshot();
+        await apply(c, m, { cursor: true });
       }),
     add: (name, id = W.newId()) =>
-      span("add", async () => {
-        await span("word", () =>
-          Word.run(async (c) => {
-            const m = await span("ensureModel", () => model(c));
-            view.activeId = await span("addTab", () => W.addTab(c, m, name, id));
-            await span("sync", () => sync(c));
-            await span("goToTab", () => W.goToTab(c, view.activeId));
-          })
-        );
-        await span("persist", persist);
-        return snapshot();
+      change("add", async (c, m) => {
+        view.activeId = await span("addTab", () => W.addTab(c, m, name, id));
+        await apply(c, m, { cursor: true });
       }),
-    async focus(id) {
-      await Word.run((c) => W.goToTab(c, id));
-      return null;
-    },
-    async rename(id, name) {
-      await Word.run(async (c) => {
-        await W.renameTab(c, await model(c), id, name);
-        await sync(c);
-      });
-      await persist();
-      return snapshot();
-    },
-    async duplicate(id, name, copyId = W.newId()) {
-      await Word.run(async (c) => {
-        const nid = await W.duplicateTab(c, await model(c), id, name, copyId);
+    rename: (id, name) =>
+      change("rename", async (c, m) => {
+        await W.renameTab(c, m, id, name);
+        await apply(c, m);
+      }),
+    duplicate: (id, name, copyId = W.newId()) =>
+      change("duplicate", async (c, m) => {
+        const nid = await W.duplicateTab(c, m, id, name, copyId);
         if (nid) view.activeId = nid;
-        await sync(c);
-        await W.goToTab(c, view.activeId);
-      });
-      await persist();
-      return snapshot();
-    },
-    async remove(id) {
-      await Word.run(async (c) => {
-        const m = await model(c);
+        await apply(c, m, { cursor: true });
+      }),
+    remove: (id) =>
+      change("remove", async (c, m) => {
         const idx = m.order.findIndex((t) => t.id === id);
+        if (idx < 0 || m.order.length <= 1) return;
         if (view.activeId === id) {
           const rest = m.order.filter((t) => t.id !== id);
-          view.activeId = (rest[Math.min(idx, rest.length - 1)] || rest[0]).id;
-          // Put the next tab on the page first, so the page never goes empty.
-          await W.applyView(c, m, view);
+          view.activeId = rest[Math.min(idx, rest.length - 1)].id;
         }
+        deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
         await W.deleteTab(c, m, id);
-        await sync(c);
-        await W.goToTab(c, view.activeId);
-      });
-      await persist();
-      return snapshot();
-    },
-    async move(id, toIndex) {
-      await Word.run(async (c) => {
-        await W.moveTab(c, await model(c), id, toIndex);
-        await sync(c);
-        await W.goToTab(c, view.activeId);
-      });
-      await persist();
-      return snapshot();
-    },
-    async setMode(mode) {
-      if (!canHide) return snapshot();
-      view.mode = mode;
-      await Word.run(async (c) => {
-        await sync(c);
-        await W.goToTab(c, view.activeId);
-      });
-      await persist();
-      return snapshot();
-    },
+        await apply(c, m, { cursor: true });
+      }),
+    move: (id, toIndex) =>
+      change("move", async (c, m) => {
+        await W.moveTab(c, m, id, toIndex);
+        await apply(c, m);
+      }),
+    setMode: (mode) =>
+      change("setMode", async (c, m) => {
+        if (canHide) view.mode = mode;
+        await apply(c, m, { cursor: true });
+      }),
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
       if (!canHide) return null;
@@ -249,44 +269,42 @@ export function createWordBackend() {
       return null;
     },
     /**
-     * Showing one tab: runs right after every selection change, so a click
-     * outside the tab (e.g. on the empty line Word keeps below it) puts the
-     * cursor back into it.
+     * A light look after the user typed or clicked (never moves the cursor).
+     * Returns a snapshot if the tab list or the active tab changed, else null.
      */
-    async keepSelection() {
-      // Skipped while a tab operation runs (it puts the cursor where it belongs itself).
-      if (view.mode === "all" || !canHide || !view.activeId || busy) return null;
-      try {
-        await Word.run((c) => W.keepSelectionInTab(c, view.activeId));
-      } catch (e) {
-        /* best effort; the next selection change tries again */
-      }
-      return null;
-    },
-    /** Light check after the user edits/moves around; returns a snapshot or null if nothing changed. */
     async poll() {
       let changed = false;
-      await Word.run(async (c) => {
-        const s = await W.readTabs(c);
-        const now = s.tabs.map((t) => t.id + "\u0000" + t.name).join("\u0001");
-        // What should be on the page: one tab, or all of them.
-        const expect = (view.mode === "all" || !canHide ? tabs : tabs.filter((t) => t.id === view.activeId))
-          .map((t) => t.id + "\u0000" + t.name)
-          .join("\u0001");
-        if (now !== expect || s.tabs.some((t) => t.dup) || s.tabs.length === 0) {
-          await sync(c);
-          changed = true;
-        }
-        if (view.mode === "all" || !canHide) {
+      try {
+        await Word.run(async (c) => {
+          if (view.mode !== "all" && canHide) {
+            const p = await W.peek(c);
+            // Undo put every tab back on the page (it undid leaving "Show all tabs").
+            const allBack = p.wrapped.length && tabs.every((t) => p.wrapped.includes(t.id));
+            // Undo (or Redo) brought another tab's page back.
+            const other = !marked(p.marks, view.activeId) && tabs.some((t) => marked(p.marks, t.id));
+            if (!allBack && !other && !undone(p.marks, p.text, view.activeId)) return;
+            await sync(c);
+            changed = true;
+            return;
+          }
+          // Every tab on the page: follow the cursor, and notice tabs added or removed in Word.
+          const s = await W.readTabs(c);
+          const now = s.tabs.map((t) => t.id + "\u0000" + t.name).join("\u0001");
+          const expect = tabs.map((t) => t.id + "\u0000" + t.name).join("\u0001");
+          if (now !== expect || s.tabs.some((t) => t.dup) || s.tabs.length === 0) {
+            await sync(c);
+            changed = true;
+          }
           const at = await W.tabAtSelection(c);
           if (at && at !== view.activeId && tabs.some((t) => t.id === at)) {
             view.activeId = at;
             changed = true;
           }
-        } else {
-          await W.keepSelectionInTab(c, view.activeId).catch(() => false);
-        }
-      });
+        });
+      } catch (e) {
+        // Word is busy (the user is typing); the next look tries again.
+        return null;
+      }
       if (changed) await persist();
       return changed ? snapshot() : null;
     },
@@ -299,10 +317,10 @@ export function createWordBackend() {
       const base = await documentBaseName();
       const filename = cleanFileName(name ? `${base} - ${name}` : base) + (format === "pdf" ? ".pdf" : ".docx");
 
-      // Exports are made from the whole document: put the tabs that are needed on
-      // the page (every tab, or for a PDF of one tab just that tab), then put the
-      // view back.
-      const exportView = format === "pdf" && which !== "all" ? { mode: "single", activeId: which } : { mode: "all" };
+      // Exports are made from the whole document: put what is exported on the
+      // page (every tab, or just that tab), then put the view back.
+      const exportView = which === "all" ? { mode: "all" } : { mode: "single", activeId: which };
+      const pick = which === "all" || !canHide ? which : "page";
       const show = (v) => Word.run(async (c) => W.applyView(c, await model(c), v));
       try {
         if (canHide) await show(exportView);
@@ -310,7 +328,7 @@ export function createWordBackend() {
         // new Word document instead; save it from there (as .docx or PDF).
         if (isMac && canOpenNew) {
           const full = await getFile(Office.FileType.Compressed);
-          const bytes = await buildExportDocx(full, which, await loadJSZip());
+          const bytes = await buildExportDocx(full, pick, await loadJSZip());
           await Word.run(async (c) => {
             c.application.createDocument(toBase64(bytes)).open();
             await c.sync();
@@ -319,7 +337,7 @@ export function createWordBackend() {
         }
         if (format === "docx") {
           const full = await getFile(Office.FileType.Compressed);
-          return { how: "download", bytes: await buildExportDocx(full, which, await loadJSZip()), filename };
+          return { how: "download", bytes: await buildExportDocx(full, pick, await loadJSZip()), filename };
         }
         return { how: "download", bytes: await getFile(Office.FileType.Pdf), filename };
       } finally {
@@ -330,7 +348,7 @@ export function createWordBackend() {
       Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, cb);
     },
   };
-  for (const k of ["load", "select", "add", "focus", "rename", "duplicate", "remove", "move", "setMode", "revealAll", "poll", "exportAs"]) {
+  for (const k of ["load", "select", "add", "rename", "duplicate", "remove", "move", "setMode", "revealAll", "poll", "exportAs"]) {
     const f = api[k];
     api[k] = (...args) => exclusive(() => f(...args));
   }

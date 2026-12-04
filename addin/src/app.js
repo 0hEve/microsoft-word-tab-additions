@@ -33,7 +33,8 @@ export function startApp(api, { root = document.getElementById("app"), platform 
 
   // ---- running work one step at a time -------------------------------------------------
   // `undo` puts the panel back if the work fails (for changes the panel shows right away).
-  function run(work, { quiet = false, undo = null } = {}) {
+  // `silent`: a background check; failures are not shown (the next one tries again).
+  function run(work, { quiet = false, silent = false, undo = null } = {}) {
     const label = (work.toString().match(/api\.(\w+)/) || [])[1] || "work";
     queue = queue.then(async () => {
       let t;
@@ -51,7 +52,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
           undo();
           render();
         }
-        toast(friendlyError(e));
+        if (!silent) toast(friendlyError(e));
       } finally {
         clearTimeout(t);
         progress.hidden = true;
@@ -428,18 +429,24 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     actions.move(d.id, to);
   });
 
-  // Follow the cursor in "Show all tabs" mode, and notice edits made in Word.
+  // After the user types or clicks in Word (once they pause): notice Undo bringing
+  // back another tab, and follow the cursor in "Show all tabs". This only reads;
+  // it never moves the cursor or the selection.
   let pollTimer;
+  let pollAt = 0;
+  const poll = () => {
+    if (drag || state.renamingId || openMenu || document.hidden) return;
+    pollAt = Date.now();
+    run(() => api.poll(), { quiet: true, silent: true });
+  };
   api.onSelectionChanged?.(() => {
-    // Straight away (no wait): keep the cursor/selection inside the tab that is showing.
-    // Not queued behind other panel work: it has to beat the next key press.
-    if (!drag && !state.renamingId && api.keepSelection) api.keepSelection();
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => {
-      if (drag || state.renamingId || openMenu) return;
-      run(() => api.poll(), { quiet: true });
-    }, 350);
+    pollTimer = setTimeout(poll, 600);
   });
+  // Word sends no event for Undo, so also look now and then while nothing else happens.
+  setInterval(() => {
+    if (Date.now() - pollAt > 2500) poll();
+  }, 3000);
 
   if (platform) document.documentElement.dataset.platform = platform;
   // Draw the tabs saved with the document right away, then again as soon as Word

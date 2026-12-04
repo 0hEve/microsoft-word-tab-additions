@@ -15,6 +15,9 @@
 //          --keep-open (leave the last document open)  --verbose (print the panel's log)
 //          --selftest (instead of measuring, run the full self-test of addin/src/selftest.js
 //                      on this checkout's code, in a one-tab document)
+//          --script file.js (instead of measuring, run that module's default export in the panel:
+//                      it gets { api, app, osa, log } and its return value is printed; `osa(src)`
+//                      runs AppleScript here, e.g. to type into Word. --raw: the panel itself does not start)
 import https from "node:https";
 import fs from "node:fs";
 import os from "node:os";
@@ -56,6 +59,11 @@ const opt = {
   cached: flag("cached"),
 };
 if (flag("selftest")) Object.assign(opt, { runs: 1, tabs: 1 });
+const scriptArg = (() => {
+  const i = argv.indexOf("--script");
+  return i >= 0 ? path.resolve(argv[i + 1]) : null;
+})();
+if (scriptArg) opt.runs = 1;
 
 // ---- AppleScript ------------------------------------------------------------------------------
 // Runs AppleScript from stdin, with arguments.
@@ -194,7 +202,17 @@ function startServer() {
       const url = new URL(req.url, "https://localhost");
       const p = url.pathname;
       if (p === "/api/bench/config")
-        return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs, selftest: flag("selftest") }), "application/json");
+        return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs, selftest: flag("selftest"), script: !!scriptArg, raw: flag("raw") }), "application/json");
+      if (p === "/api/bench/script.js" && scriptArg) return send(res, 200, fs.readFileSync(scriptArg), "text/javascript");
+      if (req.method === "POST" && p === "/api/bench/osa") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        try {
+          return send(res, 200, await osaRun(body));
+        } catch (e) {
+          return send(res, 500, e.message);
+        }
+      }
       if (req.method === "POST" && (p === "/api/bench/result" || p === "/api/log")) {
         let body = "";
         for await (const chunk of req) body += chunk;
@@ -232,7 +250,7 @@ async function oneRun(i, dir) {
   await run("open", ["-a", "Microsoft Word", file]);
   try {
     const r = await result;
-    if (r.selftest || flag("selftest")) return r;
+    if (r.selftest || flag("selftest") || scriptArg) return r;
     if (!r.load) throw new Error("The panel did not load: " + r.errors.join("; "));
     r.load.openToTabsShown = Math.round(r.load.tabsShownEpoch - openedAt);
     r.load.openToPanelStart = Math.round(r.startedAt - openedAt);
@@ -325,9 +343,24 @@ async function selftest() {
   }
 }
 
+async function script() {
+  const server = await startServer();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wta-bench-"));
+  try {
+    const r = await oneRun(0, dir);
+    console.log(JSON.stringify(r.script, null, 2));
+    for (const e of r.errors) console.log("ERROR " + e);
+    if (!r.ok) process.exitCode = 1;
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (flag("setup")) return setup();
   if (flag("selftest")) return selftest();
+  if (scriptArg) return script();
   const server = await startServer();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wta-bench-"));
   console.log(`Bench: ${opt.runs} runs, ${opt.tabs} tabs x ${opt.paras} paragraphs, ${opt.adds} adds, ${opt.selects} tab switches per run${opt.cached ? ", cached tab list" : ""}`);

@@ -46,6 +46,17 @@ export function parseTag(tag) {
   return null;
 }
 
+// The add-in's page markers: bookmarks named _wta_<tab id>.
+function stripPageMarkers(xml) {
+  const ids = new Set();
+  const out = xml.replace(/<w:bookmarkStart\b[^>]*\/>/g, (tag) => {
+    if (!/w:name="_wta_/.test(tag)) return tag;
+    ids.add((/w:id="([^"]*)"/.exec(tag) || [])[1]);
+    return "";
+  });
+  return ids.size ? out.replace(/<w:bookmarkEnd\b[^>]*\/>/g, (tag) => (ids.has((/w:id="([^"]*)"/.exec(tag) || [])[1]) ? "" : tag)) : out;
+}
+
 function stripVanish(xml) {
   return xml.replace(/<w:vanish\/>|<w:vanish w:val="(true|1|on)"\/>/g, "");
 }
@@ -53,7 +64,8 @@ function stripVanish(xml) {
 /**
  * Rewrites document.xml for an export.
  * @param {string} xml  word/document.xml
- * @param {"all"|string} which  "all" or the id of one tab
+ * @param {"all"|"page"|string} which  "all", "page" (one tab is on the page: keep
+ *   everything, without markers), or the id of one tab
  */
 export function rewriteDocumentXml(xml, which) {
   // Only touch our own outermost markers; anything the user made stays as it is.
@@ -72,7 +84,9 @@ export function rewriteDocumentXml(xml, which) {
     pos = o.end;
     let keep = "";
     const content = o.content;
-    if (which === "all") {
+    if (which === "page") {
+      if (o.kind === "tab") keep = stripVanish(content);
+    } else if (which === "all") {
       // Title pages only make sense when there is more than one tab.
       if (o.kind === "tab") keep = stripVanish(content);
       else if (tabCount > 1) keep = stripVanish(o.content);
@@ -82,7 +96,7 @@ export function rewriteDocumentXml(xml, which) {
     result += keep;
   }
   result += xml.slice(pos);
-  return result;
+  return stripPageMarkers(result);
 }
 
 /**

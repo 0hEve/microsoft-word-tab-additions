@@ -58,7 +58,8 @@ The helper checks for a new version **once a day** and installs it by itself. Yo
 
 All your tabs live in **one ordinary .docx file**. There are no extra files.
 
-- **While the Tabs panel is open**, only the tab you're in is on the page. The other tabs are kept inside the same .docx, out of the page, and come back when you open them. So select all, Delete, find & replace, word count and page count only touch the tab you're in.
+- **While the Tabs panel is open**, the page is just the tab you're in. The other tabs are kept inside the same .docx, out of the page, and come back when you open them. So select all, Delete, find & replace, word count and page count only touch the tab you're in, and you can click and type anywhere on the page.
+- **Undo** works as usual. If Undo brings back the page of another tab (for example right after switching or deleting a tab), the panel switches to that tab, so nothing gets mixed up.
 - **When you close the panel**, the whole document appears again: every tab, each starting with a title page with its name. That is also what AutoSave saves from then on.
 - When you open the panel again (or reopen the document), you're back on the tab you were using.
 
@@ -106,13 +107,14 @@ This removes the helper, the certificate and the add-in. Your documents stay as 
 | `addin/src/app.js` | Panel behaviour: list, menus, rename, drag and drop. |
 | `addin/src/backend.js` | Connects the panel to Word: views, settings, exports. |
 | `addin/src/word.js` | Reads and changes the document: tabs, title pages, stored tabs. |
+| `addin/src/ooxml.js` | Text-only helpers for Word's OOXML: unwrap, wrap and clean a tab's content. |
 | `addin/src/docx.js` | Builds exported .docx files from the document's XML. |
 | `addin/src/selftest.js` | Runs every action inside real Word (developer check). |
 | `helper/` | The local helper (Go): https server on `localhost:47913`, certificate, Office.js cache, daily updates. |
 | `manifest.xml` | Tells Word the add-in's name, ribbon button and address. |
 | `install.sh`, `uninstall.sh` | Installers. |
 
-**How a tab is stored:** on the page, each tab is a block content control tagged `wta:tab:<id>`, with the tab name as its title. With every tab on the page, a title page sits in front of each one: a content control tagged `wta:div:<id>:f|n` (`f` = first tab, which gets no page break in front). While one tab is showing, every other tab is kept as Word's own OOXML in a custom XML part (namespace `urn:wordtabadditions:tab:1`), and the tab list (order, names, which part holds which tab) is a custom XML part too (`urn:wordtabadditions:index:1`). A tab leaves the page only after its copy is stored, and a copy is deleted only after the tab is back. The add-in uses Word's shared runtime, so it notices when the panel closes and puts every tab back on the page.
+**How a tab is stored:** while one tab is showing, the page holds that tab's content and nothing else (no wrapper), plus a hidden bookmark `_wta_<id>` at its start that says which tab it is. Every tab also has a stored copy: Word's own OOXML in a custom XML part (namespace `urn:wordtabadditions:tab:2:<id>`); the copy of the tab on the page is refreshed whenever it leaves the page, and kept while it shows, because Word's Undo can put an earlier page back (Undo does not touch custom XML parts). The bookmark, or else the text the last switch took off the page, tells which tab came back. The tab list (order, names, what is on the page) is a custom XML part too (`urn:wordtabadditions:index:1`). With every tab on the page ("Show all tabs", or the panel is closed), each tab is a block content control tagged `wta:tab:<id>` with the tab name as its title, after a title page tagged `wta:div:<id>:f|n` (`f` = first tab, which gets no page break in front). Whatever leaves the page is stored first, in the same batch. The add-in uses Word's shared runtime, so it notices when the panel closes and puts every tab back on the page. Documents from older versions (hidden text, or stored tabs in `urn:wordtabadditions:tab:1`) are converted when the panel opens.
 
 ```bash
 npm install
@@ -123,7 +125,7 @@ npm run screenshots             # redo the panel images (needs a Chromium for Pl
 
 **Releasing:** push a tag such as `v1.2.0`. GitHub Actions builds the helper for Apple silicon and Intel, packages everything and publishes the release. Installed copies update within a day.
 
-**Measuring speed inside Word:** `npm run bench -- --setup` adds a "Tabs Bench" add-in to Word (restart Word once). After that, `npm run bench` opens test documents in Word, then measures how long the panel takes to show the tabs, how long adding a tab takes, and how long switching tabs takes, with a breakdown per step. It serves this folder on `localhost:47914`, so the installed add-in is not touched. `--baseline` saves the run to compare later runs against (`.bench/baseline.json`). Word's timings vary from run to run, so compare medians over several runs (`--runs 10`). `--cached` measures a document that was used with the panel before (it remembers its tab list, so the panel shows it right away). `--selftest` runs the full self-test (every tab action, checking what is hidden after each one) on this checkout's code instead of measuring.
+**Measuring speed inside Word:** `npm run bench -- --setup` adds a "Tabs Bench" add-in to Word (restart Word once). After that, `npm run bench` opens test documents in Word, then measures how long the panel takes to show the tabs, how long adding a tab takes, and how long switching tabs takes, with a breakdown per step. It serves this folder on `localhost:47914`, so the installed add-in is not touched. `--baseline` saves the run to compare later runs against (`.bench/baseline.json`). Word's timings vary from run to run, so compare medians over several runs (`--runs 10`). `--cached` measures a document that was used with the panel before (it remembers its tab list, so the panel shows it right away). `--selftest` runs the full self-test (every tab action, checking the page after each one) on this checkout's code instead of measuring. `--script file.js` runs a module of your own in the panel instead (its default export gets `{ api, app, osa, log, sleep }`; `osa` runs AppleScript, e.g. `tell application "Microsoft Word" to type text selection text "hi"` to type like a user); add `--raw` to run it without the panel starting.
 
 **Testing inside Word:** put `scripts/manifest.selftest.xml` into Word's add-in folder, then open a document that loads that add-in. The panel runs every action and writes the results to `~/Library/Application Support/WordTabAdditions/debug.log`.
 

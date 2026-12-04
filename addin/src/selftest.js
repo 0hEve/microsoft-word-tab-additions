@@ -66,15 +66,21 @@ export async function runSelfTest(api, _app, { inWindowOnly = false } = {}) {
   await step("add", async () => names(await api.add("Tab 2")));
   let snap = await api.load();
   const second = snap.tabs[1];
+  // The page is the tab: typing anywhere on it goes into the tab.
   await step("type", () =>
     Word.run(async (c) => {
-      const cc = c.document.contentControls.getByTag("wta:tab:" + second.id).getFirst();
-      cc.insertText("Second tab text", "Start");
-      cc.insertParagraph("Second tab line two", "End");
+      c.document.body.insertText("Second tab text", "Start");
+      c.document.body.insertParagraph("Second tab line two", "End");
       await c.sync();
       return "ok";
     })
   );
+  const pageText = () =>
+    Word.run(async (c) => {
+      c.document.body.load("text");
+      await c.sync();
+      return c.document.body.text.replace(/\s+/g, " ").trim();
+    });
   await step("rename", async () => names(await api.rename(second.id, "Beta")));
   await step("duplicate", async () => names(await api.duplicate(second.id, "Copy of Beta")));
   snap = await api.load();
@@ -85,21 +91,30 @@ export async function runSelfTest(api, _app, { inWindowOnly = false } = {}) {
   await step("delete copy", async () => names(await api.remove(byName(snap, "Copy of Beta").id)));
   snap = await api.load();
   await step("select Tab 1", async () => (await api.select(byName(snap, "Tab 1").id)).activeId);
+  await step("page is Tab 1 (want First tab text)", pageText);
+  await step("select Beta and back", async () => {
+    await api.select(byName(snap, "Beta").id);
+    const beta = await pageText();
+    await api.select(byName(snap, "Tab 1").id);
+    return beta + " / " + (await pageText());
+  });
   await step("pdf pages single (want 1)", pdfPages);
   await step("all", async () => (await api.setMode("all")).mode);
   await step("pdf pages all (want 4)", pdfPages);
-  await step("single", async () => (await api.setMode("single")).mode);
   await step("export docx all", async () => {
     const full = await api._getFile(Office.FileType.Compressed);
     const JSZip = await loadJSZip();
     const z = await JSZip.loadAsync(await buildExportDocx(full, "all", JSZip));
     const x = await z.file("word/document.xml").async("string");
-    return [/First tab text/.test(x), /Second tab text/.test(x), /wta:/.test(x), /<w:vanish\/>/.test(x)].join(",") + " (want true,true,false,false)";
+    return [/First tab text/.test(x), /Second tab text/.test(x), /wta:|_wta_/.test(x), /<w:vanish\/>/.test(x)].join(",") + " (want true,true,false,false)";
   });
+  await step("single", async () => (await api.setMode("single")).mode);
   await step("export docx Beta", async () => {
+    await api.select(byName(snap, "Beta").id);
     const full = await api._getFile(Office.FileType.Compressed);
+    await api.select(byName(snap, "Tab 1").id);
     const JSZip = await loadJSZip();
-    const z = await JSZip.loadAsync(await buildExportDocx(full, byName(snap, "Beta").id, JSZip));
+    const z = await JSZip.loadAsync(await buildExportDocx(full, "page", JSZip));
     const x = await z.file("word/document.xml").async("string");
     return [/First tab text/.test(x), /Second tab text/.test(x), />Beta</.test(x)].join(",") + " (want false,true,false)";
   });
@@ -120,12 +135,15 @@ export async function runSelfTest(api, _app, { inWindowOnly = false } = {}) {
     return "fired";
   });
   if (!inWindowOnly) await step("export Beta via new window", async () => (await api.exportAs(byName(snap, "Beta").id, "docx")).how);
-  await step("structure", () =>
+  await step("structure (want no markers on the page, 2 stored tabs)", () =>
     Word.run(async (c) => {
       const ccs = c.document.body.contentControls;
       ccs.load("items/tag,items/title");
+      const parts = c.document.customXmlParts;
+      parts.load("items/namespaceUri");
       await c.sync();
-      return ccs.items.map((x) => x.tag + "=" + x.title).join(" ; ");
+      const ours = parts.items.map((p) => p.namespaceUri).filter((n) => /wordtabadditions/.test(n));
+      return ccs.items.map((x) => x.tag + "=" + x.title).join(" ; ") + " | parts: " + ours.map((n) => n.replace("urn:wordtabadditions:", "")).join(" ");
     })
   );
   devlog("SELFTEST DONE " + log.filter((x) => !x.ok).length + " failed");
