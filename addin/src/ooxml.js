@@ -103,24 +103,6 @@ const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:va
 // Word hands out \r\n; a stored copy read back through DOMParser has \n.
 const normEol = (s) => (s.includes("\r") ? s.replace(/\r\n?/g, "\n") : s);
 
-/** Does a package (or a stored tab, XML-escaped) carry embedded fonts? */
-export function hasEmbeddedFonts(xml) {
-  return /\/word\/fonts\/|obfuscatedFont|(?:<|&lt;)w:embed(?:Regular|Bold|Italic|BoldItalic)\b/i.test(xml);
-}
-
-/**
- * Drops embedded fonts from a package. A document that embeds its fonts (Google
- * Docs exports do) puts all of them, often 8-10 MB, into every getOoxml(); the
- * document itself already has them, so a stored tab keeps only fontTable.xml.
- */
-export function stripEmbeddedFonts(pkgXml) {
-  if (!hasEmbeddedFonts(pkgXml)) return pkgXml;
-  return pkgXml
-    .replace(/<pkg:part\b[^>]*?pkg:name="\/word\/fonts\/[^"]*"[^>]*>[\s\S]*?<\/pkg:part>/gi, "")
-    .replace(/<pkg:part\b[^>]*?pkg:name="\/word\/_rels\/fontTable\.xml\.rels"[^>]*>[\s\S]*?<\/pkg:part>/gi, "")
-    .replace(/<w:embed(?:Regular|Bold|Italic|BoldItalic)\b[^>]*\/>/g, "");
-}
-
 /** Is this the same stored content, apart from the ids Word renews on every round trip? */
 export function sameStored(a, b) {
   if (a === b) return true;
@@ -164,9 +146,9 @@ export function dropLastEmptyParagraph(content) {
   return m ? content.slice(0, m.index) : content;
 }
 
-/** A tab's content as stored: a package with plain body content and no embedded fonts. */
+/** A tab's content as stored: a package with plain body content. */
 export function toStored(pkgXml) {
-  const b = splitBody(normEol(stripEmbeddedFonts(pkgXml)));
+  const b = splitBody(normEol(pkgXml));
   b.content = stripMarkers(unwrapOurs(b.content));
   return joinBody(b);
 }

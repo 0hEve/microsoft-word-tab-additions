@@ -26,7 +26,7 @@
 // changes the page and stores it right after, before anything else happens.
 
 import { TAB_PREFIX, DIV_PREFIX } from "./docx.js";
-import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, hasEmbeddedFonts, MARKER_PREFIX } from "./ooxml.js";
+import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, MARKER_PREFIX } from "./ooxml.js";
 
 export const newId = () => Math.random().toString(36).slice(2, 10);
 
@@ -224,7 +224,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     // Page markers (bookmarks) on the page, and the page's text fingerprint (to recognise a page put back by Undo).
     marks: pageMarkers,
     pageText,
-    rawLong: false, // the page's XML is long whatever the tab (the document embeds its fonts)
+    rawLong: false, // the page's XML is long whatever the tab (e.g. the document embeds its fonts)
   };
 
   // Copies of a tab on the page (e.g. copy/paste in Word) get their own id.
@@ -565,14 +565,13 @@ async function render(context, m, target, cursor, desktop = false) {
       // tab goes into a new paragraph right after the one before it.
       else context.document.contentControls.getByTag(TAB_PREFIX + m.order[i - 1].id).getFirst().insertParagraph("", "After").insertOoxml(x, "Replace");
     });
-    if (desktop) settle(context.document, null);
+    if (desktop) markProofread(context.document);
     m.layout = "all";
     m.relayout = false;
     m.pageId = null;
   } else {
-    const stored = content.get(target) || EMPTY;
-    body.insertOoxml(forBody(stored), "Replace");
-    if (desktop) settle(context.document, stored);
+    body.insertOoxml(forBody(content.get(target) || EMPTY), "Replace");
+    if (desktop) markProofread(context.document);
     if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
@@ -744,7 +743,7 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
       // (checked in Word), so an empty tab needs no insert.
       if (content !== EMPTY) {
         body.insertOoxml(forBody(content), "Replace");
-        if (desktop) settle(doc, content);
+        if (desktop) markProofread(doc);
       }
     }
     body.getRange("Start").insertBookmark(markerName(target));
@@ -752,8 +751,7 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
   };
   // Reading a long page and inserting another in the same batch takes Word about
   // twice as long as the two batches apart (measured: 1000 ms vs 450 ms for 120
-  // pages), so with a long page on either side (embedded fonts make every page
-  // long to read) the page is read first, then changed.
+  // pages), so with a long page on either side the page is read first, then changed.
   const split = content !== null && content !== EMPTY && (m.rawLong || isLong(leaving) || isLong(content));
   if (!split) writePage();
   let failed = null;
@@ -818,19 +816,14 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
 const LONG = 200000;
 const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
 
-// Right after a tab goes onto the page (same batch, while its loading spinner
-// shows), so that scrolling it doesn't stutter (WordApiDesktop 1.4):
-// - Word treats inserted text as new and proofreads all of it on its main thread
-//   (measured: 87% of it busy for seconds on a 19-page tab). The tab was proofread
-//   before, so it is marked as checked; what you type after is checked as usual.
-// - Word lays out pages only as you scroll to them, a stall at each one. A tab of
-//   up to about 120 pages is laid out at once (30-300 ms); a longer one isn't, so
-//   a huge tab never holds up the switch.
-const LAYOUT_MAX = 1200000;
-function settle(doc, stored) {
+// Word treats text inserted on the page as new and proofreads all of it on its
+// main thread, which made scrolling and typing stutter for seconds (measured: 87%
+// of it busy on a 19-page tab). The tab was proofread before, so right after it
+// goes onto the page (same batch) it is marked as checked; what you type after is
+// checked as usual. (WordApiDesktop 1.4.)
+function markProofread(doc) {
   doc.isSpellingChecked = true;
   doc.isGrammarChecked = true;
-  if (stored && stored.length <= LAYOUT_MAX) doc.repaginate();
 }
 
 // The page as the quick batch found it (its content and its markers).
@@ -859,28 +852,16 @@ export async function saveModel(context, m) {
   doneIndex();
 }
 
-/**
- * Reads the stored copies not known yet, so tabs can go onto the page in one round trip.
- * Copies made before embedded fonts were left out (8-10 MB each, in a document that
- * embeds its fonts) are stored again without them, once.
- */
+/** Are all stored copies known (no need to ask Word for them)? */
+export const allCached = (m) => [...m.store.values()].every((pid) => storedCache.has(pid));
+
+/** Reads the stored copies not known yet, so tabs can go onto the page in one round trip. */
 export async function prefetchStored(context, m) {
   const reads = [];
-  for (const [id, pid] of m.store) if (!storedCache.has(pid)) reads.push([id, pid, context.document.customXmlParts.getItem(pid).getXml()]);
+  for (const pid of m.store.values()) if (!storedCache.has(pid)) reads.push([pid, context.document.customXmlParts.getItem(pid).getXml()]);
   if (!reads.length) return;
   await context.sync();
-  for (const [id, pid, r] of reads) {
-    const stored = parseStore(r.value).stored;
-    storedCache.set(pid, stored);
-    if (hasEmbeddedFonts(r.value)) {
-      m.rawLong = true; // this document's pages carry its fonts: long to read
-      if (!m.pending.has(id)) m.pending.set(id, stored);
-    }
-  }
-  if (m.pending.size) {
-    note("slim: stored " + m.pending.size + " tab(s) again without embedded fonts");
-    await saveModel(context, m);
-  }
+  for (const [pid, r] of reads) storedCache.set(pid, parseStore(r.value).stored);
 }
 
 // ---- tab actions --------------------------------------------------------------------------------

@@ -94,8 +94,8 @@ export function createWordBackend() {
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
-  // Word for Mac/Windows (WordApiDesktop 1.4): after a tab goes onto the page, it can
-  // be laid out at once and marked as already proofread (see W.quickSwitch).
+  // Word for Mac/Windows (WordApiDesktop 1.4): a tab put on the page can be marked
+  // as already proofread (see markProofread in word.js).
   const desktop = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
   const isMac = Office.context.platform === Office.PlatformType.Mac;
   const view = {
@@ -363,7 +363,8 @@ export function createWordBackend() {
         persist();
         // Read the stored tabs now, so switching to them later is one round trip.
         const m = live;
-        if (W.canQuick(m)) later.push(() => span("prefetch", () => Word.run((c) => W.prefetchStored(c, m))));
+        // (Not even a call into Word when all are known: it would wait while Word is busy.)
+        if (W.canQuick(m) && !W.allCached(m)) later.push(() => span("prefetch", () => Word.run((c) => W.prefetchStored(c, m))));
         return snapshot();
       }),
     select: (id) =>

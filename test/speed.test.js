@@ -65,11 +65,10 @@ test("adding a tab: one round trip to Word, then everything is stored", async ()
   assert.equal(index(fake).shown, "t2");
 });
 
-test("switching tabs: one round trip; the page is proofread and laid out; an unchanged tab is not stored again", async () => {
+test("switching tabs: one round trip; the page is marked as proofread; an unchanged tab is not stored again", async () => {
   const { fake, api, first, counted } = await twoTabs();
   assert.match(stored(fake, "t2"), /beta/);
   const saves = fake.state.settingsSaves;
-  const layouts = fake.state.repaginates;
   const before = partOf(fake, first)[0];
   const c = await counted(() => api.select("t2"));
   assert.equal(c.blocking, 1);
@@ -78,7 +77,6 @@ test("switching tabs: one round trip; the page is proofread and laid out; an unc
   assert.equal(partOf(fake, first)[0], before, "Tab 1's stored copy is not written again");
   assert.equal(index(fake).shown, "t2", "the list says which tab is on the page");
   assert.equal(fake.state.spellingChecked && fake.state.grammarChecked, true, "marked as proofread (in the same batch)");
-  assert.equal(fake.state.repaginates, layouts + 1, "laid out (in the same batch)");
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(fake.state.settingsSaves, saves, "no settings save (it pauses Word and starts AutoSave)");
 });
@@ -213,7 +211,7 @@ test("the background look notices Undo bringing another tab back, with or withou
   assert.equal(fake.text(), "Alpha text", "Tab 1 was not overwritten with Tab 2's page");
 });
 
-test("long tabs: read first, then switch; a huge tab is not laid out at once", async () => {
+test("long tabs: read first, then switch", async () => {
   const long = Array.from({ length: 3000 }, (_, i) => `Long tab paragraph ${i} with some words in it to make it long enough`);
   const { fake, api, first, counted } = await twoTabs(long);
   let c = await counted(() => api.select("t2"));
@@ -234,14 +232,6 @@ test("long tabs: read first, then switch; a huge tab is not laid out at once", a
   assert.deepEqual(writes.slice(0, 1), ["Body.clear"], "only the careful way changed the page");
   assert.match(stored(fake, "t2"), /after undo/);
 
-  const huge = Array.from({ length: 16000 }, (_, i) => `Huge paragraph ${i} with plenty of text to cross the layout limit.`);
-  const h = await twoTabs(huge);
-  const layouts = h.fake.state.repaginates;
-  await h.api.select("t2");
-  await h.api.select(h.first);
-  await h.api.idle();
-  assert.equal(h.fake.state.repaginates, layouts + 1, "the short tab is laid out, the huge one isn't");
-  assert.equal(h.fake.state.spellingChecked, true, "but it is marked as proofread");
 });
 
 test("no ghost tabs: a deleted tab's copy that comes back is dropped; a pasted unknown marker makes no tab", async () => {
@@ -264,28 +254,15 @@ test("no ghost tabs: a deleted tab's copy that comes back is dropped; a pasted u
   assert.equal(stored(fake, "t2"), null, "the deleted tab's copy is dropped");
 });
 
-test("opening: unchanged settings are not saved again; old copies with embedded fonts are slimmed once", async () => {
-  const { fake, api, first } = await setup();
+test("opening a document again does not save its settings again (that would start AutoSave)", async () => {
+  const { fake, api } = await setup();
   await api.add("Tab 2", "t2");
   await api.idle();
-  // A copy stored by an older version, with the document's embedded fonts in it.
-  const [pid, xml] = partOf(fake, first);
-  const font = `&lt;pkg:part pkg:name=&quot;/word/fonts/font1.odttf&quot;&gt;&lt;pkg:binaryData&gt;${"A".repeat(4000)}&lt;/pkg:binaryData&gt;&lt;/pkg:part&gt;`;
-  fake.state.parts.delete(pid);
-  fake.state.parts.set("{part-from-an-older-version}", xml.replace("&lt;/pkg:package&gt;", font + "&lt;/pkg:package&gt;"));
   await new Promise((r) => setTimeout(r, 10));
   const saves = fake.state.settingsSaves;
-
-  await createWordBackend().load().then(() => new Promise((r) => setTimeout(r, 10)));
-  assert.equal(fake.state.settingsSaves, saves, "no settings save on opening (it would start AutoSave)");
+  const again = createWordBackend();
+  await again.load();
+  await again.idle();
   await new Promise((r) => setTimeout(r, 10));
-  const [slimId, slim] = partOf(fake, first);
-  assert.notEqual(slimId, "{part-from-an-older-version}", "stored again");
-  assert.doesNotMatch(slim, /odttf/, "without the fonts");
-  assert.match(stored(fake, first), /Alpha text/);
-
-  const third = createWordBackend();
-  await third.load();
-  await third.idle();
-  assert.equal(partOf(fake, first)[0], slimId, "only once");
+  assert.equal(fake.state.settingsSaves, saves);
 });
