@@ -116,3 +116,22 @@ test("a picture between tabs (no text) is kept with the tab before it", async ()
   assert.deepEqual([...out.keys()], ["a"]);
   assert.match(splitBody(out.get("a")).content, /a<\/w:t>[\s\S]*<w:drawing>/);
 });
+
+test("reads the page's markers and content control tags from its XML", async () => {
+  const { pageMarks } = await import("../addin/src/ooxml.js");
+  const r = pageMarks(sample);
+  assert.deepEqual(r.markers, ["_wta_abc"]);
+  assert.deepEqual(r.tags, []);
+  const xml = `<w:document><w:body><w:p><w:bookmarkStart w:id="1" w:name="_WTA_Up"/><w:bookmarkEnd w:id="1"/><w:bookmarkStart w:id="2" w:name="mine"/><w:bookmarkEnd w:id="2"/></w:p><w:sdt><w:sdtPr><w:tag w:val="wta:tab:x"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt><w:sectPr/></w:body></w:document>`;
+  assert.deepEqual(pageMarks(xml), { markers: ["_WTA_Up"], tags: ["wta:tab:x"] });
+});
+
+test("a text fingerprint ignores how Word splits runs, spaces and line breaks", async () => {
+  const { textSignature } = await import("../addin/src/ooxml.js");
+  const doc = (body) => `<w:document><w:body>${body}<w:sectPr/></w:body></w:document>`;
+  const a = textSignature(doc(`<w:p><w:r><w:t>Hello world</w:t></w:r></w:p><w:p/>`));
+  const b = textSignature(doc(`<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>`));
+  assert.equal(a, b);
+  assert.notEqual(a, textSignature(doc(`<w:p><w:r><w:t>Hello word</w:t></w:r></w:p>`)));
+  assert.equal(textSignature(doc(`<w:p><w:r><w:tab/></w:r></w:p>`)), textSignature(doc(`<w:p/>`)));
+});

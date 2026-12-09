@@ -455,6 +455,12 @@ export function startApp(api, { root = document.getElementById("app"), platform 
   if (cached) apply(cached);
   const load = () => api.load({ onRead: apply });
   run(load);
+  // Word is written right after a change (the panel doesn't wait for it). If that
+  // fails, say so and show what the document really has.
+  api.onLaterError?.((e) => {
+    toast(friendlyError(e));
+    run(() => retry(load), { quiet: true, silent: true });
+  });
 
   // Closing the panel shows the whole document (that is also what gets saved);
   // opening it again goes back to the tab you were on.

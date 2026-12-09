@@ -4,6 +4,8 @@
 import * as W from "./word.js";
 import { buildExportDocx } from "./docx.js";
 import { span } from "./perf.js";
+import { devlog } from "./devlog.js";
+import { sameStored } from "./ooxml.js";
 
 const SETTINGS_ACTIVE = "wta.activeId";
 const SETTINGS_MODE = "wta.mode";
@@ -101,21 +103,39 @@ export function createWordBackend() {
   // the page, but not its stored copies. So the session remembers what it swapped
   // (and deleted), to tell which tab the page is.
   let deleted = []; // { id, name, index }
-  let swaps = []; // { from, fromText, to, toText }: one tab's page replaced by another's
+  let swaps = []; // { from, fromText, to, toText }: one tab's page replaced by another's (text fingerprints)
 
-  async function persist() {
+  // The model after the last change, so the next change needs no fresh look at
+  // the document (W.canQuick, W.quickSwitch). Dropped whenever something may
+  // have changed it behind the add-in's back.
+  let live = null;
+  // Content that left the page and is not stored yet: tab id -> stored content.
+  // Kept until it is stored, whatever happens in between.
+  const unsaved = new Map();
+  // Work that runs right after the current change, before the next one starts:
+  // writing stored copies and the tab list, and saving the settings.
+  const later = [];
+  let onLaterError = null;
+
+  function persistNow() {
     setting(SETTINGS_ACTIVE, view.activeId);
     setting(SETTINGS_MODE, view.mode);
     // The tab list, so the panel can show it right away next time (see cached()).
     setting(SETTINGS_TABS, tabs);
     // Reopen this panel automatically next time the document opens.
     setting("Office.AutoShowTaskpaneWithDocument", true);
-    await saveSettings();
+    return saveSettings();
   }
+  // Settings are saved after the change (nobody waits for them).
+  const persist = () => {
+    if (!later.includes(persistNow)) later.push(persistNow);
+  };
 
   const marked = (marks, id) => marks.some((n) => n.toLowerCase() === W.markerName(id).toLowerCase());
   // Undo brought back the page of a deleted tab: it is a tab again.
   const revive = (m, d) => {
+    const at = m.order.findIndex((e) => e.id === d.id);
+    if (at >= 0) m.order.splice(at, 1);
     m.order.splice(Math.min(d.index, m.order.length), 0, { id: d.id, name: d.name });
     m.pageId = d.id;
     m.pageMarked = marked(m.marks, d.id);
@@ -132,6 +152,8 @@ export function createWordBackend() {
     return null;
   };
   const resolve = (m) => {
+    // A tab found on the page that the stored list didn't have yet: the session knows its name.
+    for (const e of m.order) if (e.found) e.name = (tabs.find((t) => t.id === e.id) || e).name;
     if (m.layout !== "single" || !canHide) return;
     const u = undone(m.marks, m.pageText, m.pageId);
     if (!u) return;
@@ -148,8 +170,11 @@ export function createWordBackend() {
   };
   const model = (c) =>
     span("ensureModel", async () => {
+      live = null;
       const m = await W.ensureModel(c, { useParts: canHide, activeId: view.activeId });
       resolve(m);
+      // What left the page but was not stored yet is stored with this change.
+      for (const [id, s] of unsaved) if (m.order.some((e) => e.id === id)) m.pending.set(id, s);
       return m;
     });
   const apply = (c, m, opts) =>
@@ -161,6 +186,25 @@ export function createWordBackend() {
     tabs = m.order.map((t) => ({ id: t.id, name: t.name }));
     if (!m.order.some((t) => t.id === view.activeId)) view.activeId = m.order[0].id;
   };
+  // The model is what the document is now: keep it for the next change.
+  const settled = (m) => {
+    for (const id of [...unsaved.keys()]) if (!m.pending.has(id)) unsaved.delete(id);
+    live = m;
+  };
+  // Writes what the model still has to write, after the change.
+  const save = (m) =>
+    later.push(() =>
+      span("save", async () => {
+        if (live !== m) return; // a later look at the document replaced it (and wrote it)
+        try {
+          await Word.run((c) => W.saveModel(c, m));
+          settled(m);
+        } catch (e) {
+          live = null; // the next change takes the careful way, and stores what is unsaved
+          throw e;
+        }
+      })
+    );
 
   // Re-reads the document, repairs it, and puts the right tab(s) on the page.
   // `onRead` gets the tab list as soon as it is known, before the page is changed.
@@ -172,38 +216,117 @@ export function createWordBackend() {
     onRead?.(snapshot());
     await apply(context, m, { cursor });
     remember(m);
+    settled(m);
     return m;
   }
 
   // Tab operations move content between the page and stored copies, so they must
-  // never overlap (e.g. a startup load and a click): run them one at a time.
+  // never overlap (e.g. a startup load and a click): run them one at a time,
+  // each followed by the work it left for later.
   let chain = Promise.resolve();
+  let quietUntil = 0;
+  async function drain() {
+    while (later.length) {
+      const job = later.shift();
+      try {
+        await job();
+      } catch (e) {
+        devlog("later", "FAILED", e && e.message);
+        onLaterError?.(e);
+      }
+    }
+    // Word reports the add-in's own cursor moves as selection changes; don't look again for those.
+    quietUntil = performance.now() + 300;
+  }
   const exclusive = (fn) => {
-    const r = chain.then(fn);
-    chain = r.catch(() => {});
+    const r = chain.then(() => {
+      quietUntil = Infinity;
+      return fn();
+    });
+    chain = r.catch(() => {}).then(drain);
     return r;
   };
 
   const snapshot = () => ({ tabs: tabs.slice(), activeId: view.activeId, mode: view.mode, canHide });
 
-  // Runs a change to the tab list in Word, then remembers the result.
-  const change = (name, fn) =>
-    span(name, async () => {
-      await span("word", () =>
-        Word.run(async (c) => {
-          const m = await model(c);
-          await fn(c, m);
-          remember(m);
-        })
-      );
-      await span("persist", persist);
+  // The careful way: a fresh look at the document, then the change.
+  const careful = (fn) =>
+    span("word", () =>
+      Word.run(async (c) => {
+        const m = await model(c);
+        await fn(c, m);
+        remember(m);
+        settled(m);
+      })
+    ).then(() => {
+      persist();
       return snapshot();
     });
+  const change = (name, fn) => span(name, () => careful(fn));
+
+  /**
+   * A change while one tab shows, the quick way if it can be (one round trip, or
+   * none), else the careful way (`fn`).
+   * `plan(m)` returns null (use the careful way), { apply } (only the model changes;
+   * Word is written after), or { target, content, apply } (a tab goes onto the page:
+   * `content`, or null to keep the page; `apply(m, left)` changes the model after).
+   */
+  const quickOr = (name, plan, fn) =>
+    span(name, async () => {
+      const m = canHide && view.mode !== "all" && W.canQuick(live) ? live : null;
+      const p = m && plan(m);
+      if (p && !p.target) {
+        p.apply(m);
+        remember(m);
+        save(m);
+        persist();
+        return snapshot();
+      }
+      if (p) {
+        const from = m.pageId;
+        let r;
+        try {
+          r = await span("word", () =>
+            Word.run((c) =>
+              W.quickSwitch(c, m, p.target, p.content, {
+                cursor: true,
+                check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
+              })
+            )
+          );
+        } catch (e) {
+          live = null; // the page was put back; the next change takes a fresh look
+          throw e;
+        }
+        if (r.ok) {
+          p.apply(m, r.left);
+          // The tab that left is stored after, unless it didn't change (Word's
+          // own ids aside: they are new after every round trip).
+          if (m.order.some((e) => e.id === from) && !sameStored(r.left, W.cachedStored(m, from))) {
+            m.pending.set(from, r.left);
+            unsaved.set(from, r.left);
+          }
+          swaps = [...swaps.slice(-19), { from, fromText: r.fromText, to: p.target, toText: r.toText }];
+          view.activeId = p.target;
+          remember(m);
+          save(m);
+          persist();
+          return snapshot();
+        }
+        live = null;
+      }
+      return careful(fn);
+    });
+
+  // A tab's content, known without asking Word (or undefined).
+  const known = (m, id) => W.cachedStored(m, id);
 
   const api = {
     canHide,
     newId: W.newId,
     _getFile: getFile,
+    /** Resolves when everything started so far is done, including the work left for after. */
+    idle: () => chain,
     /** The tab list saved with the document last time, to draw before Word answers. */
     cached() {
       const saved = setting(SETTINGS_TABS);
@@ -216,47 +339,111 @@ export function createWordBackend() {
     load: ({ onRead } = {}) =>
       span("load", async () => {
         await span("word", () => Word.run((c) => sync(c, { onRead })));
-        await span("persist", persist);
+        persist();
+        // Read the stored tabs now, so switching to them later is one round trip.
+        const m = live;
+        if (W.canQuick(m)) later.push(() => span("prefetch", () => Word.run((c) => W.prefetchStored(c, m))));
         return snapshot();
       }),
     select: (id) =>
-      change("select", async (c, m) => {
-        view.activeId = id;
-        await apply(c, m, { cursor: true });
-      }),
-    add: (name, id = W.newId()) =>
-      change("add", async (c, m) => {
-        view.activeId = await span("addTab", () => W.addTab(c, m, name, id));
-        await apply(c, m, { cursor: true });
-      }),
-    rename: (id, name) =>
-      change("rename", async (c, m) => {
-        await W.renameTab(c, m, id, name);
-        await apply(c, m);
-      }),
-    duplicate: (id, name, copyId = W.newId()) =>
-      change("duplicate", async (c, m) => {
-        const nid = await W.duplicateTab(c, m, id, name, copyId);
-        if (nid) view.activeId = nid;
-        await apply(c, m, { cursor: true });
-      }),
-    remove: (id) =>
-      change("remove", async (c, m) => {
-        const idx = m.order.findIndex((t) => t.id === id);
-        if (idx < 0 || m.order.length <= 1) return;
-        if (view.activeId === id) {
-          const rest = m.order.filter((t) => t.id !== id);
-          view.activeId = rest[Math.min(idx, rest.length - 1)].id;
+      quickOr(
+        "select",
+        (m) => {
+          if (id === m.pageId || !m.order.some((e) => e.id === id)) return null;
+          const content = known(m, id);
+          return content === undefined ? null : { target: id, content, apply: () => {} };
+        },
+        async (c, m) => {
+          view.activeId = id;
+          await apply(c, m, { cursor: true });
         }
-        deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
-        await W.deleteTab(c, m, id);
-        await apply(c, m, { cursor: true });
-      }),
+      ),
+    add: (name, id = W.newId()) =>
+      quickOr(
+        "add",
+        (m) =>
+          m.order.some((e) => e.id === id)
+            ? null
+            : {
+                target: id,
+                content: W.EMPTY,
+                apply: (m) => {
+                  m.order.push({ id, name });
+                  m.pending.set(id, W.EMPTY);
+                },
+              },
+        async (c, m) => {
+          view.activeId = await span("addTab", () => W.addTab(c, m, name, id));
+          await apply(c, m, { cursor: true });
+        }
+      ),
+    rename: (id, name) =>
+      quickOr(
+        "rename",
+        (m) => (m.order.some((e) => e.id === id) ? { apply: (m) => W.renameTab(null, m, id, name) } : null),
+        async (c, m) => {
+          await W.renameTab(c, m, id, name);
+          await apply(c, m);
+        }
+      ),
+    duplicate: (id, name, copyId = W.newId()) =>
+      quickOr(
+        "duplicate",
+        (m) => {
+          const at = m.order.findIndex((e) => e.id === id);
+          if (at < 0 || m.order.some((e) => e.id === copyId)) return null;
+          const insert = (m, content) => {
+            m.order.splice(at + 1, 0, { id: copyId, name });
+            m.pending.set(copyId, content);
+          };
+          // A copy of the tab on the page: the page stays, it just becomes the copy.
+          if (id === m.pageId) return { target: copyId, content: null, apply: (m, left) => insert(m, left) };
+          const content = known(m, id);
+          return content === undefined ? null : { target: copyId, content, apply: (m) => insert(m, content) };
+        },
+        async (c, m) => {
+          const nid = await W.duplicateTab(c, m, id, name, copyId);
+          if (nid) view.activeId = nid;
+          await apply(c, m, { cursor: true });
+        }
+      ),
+    remove: (id) =>
+      quickOr(
+        "remove",
+        (m) => {
+          const idx = m.order.findIndex((t) => t.id === id);
+          if (idx < 0 || m.order.length <= 1) return null;
+          const drop = (m) => {
+            deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
+            W.deleteTab(null, m, id);
+          };
+          if (id !== m.pageId) return { apply: drop };
+          const rest = m.order.filter((t) => t.id !== id);
+          const next = rest[Math.min(idx, rest.length - 1)].id;
+          const content = known(m, next);
+          return content === undefined ? null : { target: next, content, apply: drop };
+        },
+        async (c, m) => {
+          const idx = m.order.findIndex((t) => t.id === id);
+          if (idx < 0 || m.order.length <= 1) return;
+          if (view.activeId === id) {
+            const rest = m.order.filter((t) => t.id !== id);
+            view.activeId = rest[Math.min(idx, rest.length - 1)].id;
+          }
+          deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
+          await W.deleteTab(c, m, id);
+          await apply(c, m, { cursor: true });
+        }
+      ),
     move: (id, toIndex) =>
-      change("move", async (c, m) => {
-        await W.moveTab(c, m, id, toIndex);
-        await apply(c, m);
-      }),
+      quickOr(
+        "move",
+        (m) => (m.order.some((e) => e.id === id) ? { apply: (m) => W.moveTab(null, m, id, toIndex) } : null),
+        async (c, m) => {
+          await W.moveTab(c, m, id, toIndex);
+          await apply(c, m);
+        }
+      ),
     setMode: (mode) =>
       change("setMode", async (c, m) => {
         if (canHide) view.mode = mode;
@@ -265,7 +452,11 @@ export function createWordBackend() {
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
       if (!canHide) return null;
-      await Word.run(async (c) => W.applyView(c, await model(c), { mode: "all" }));
+      await Word.run(async (c) => {
+        const m = await model(c);
+        await W.applyView(c, m, { mode: "all" });
+        settled(m);
+      });
       return null;
     },
     /**
@@ -305,7 +496,7 @@ export function createWordBackend() {
         // Word is busy (the user is typing); the next look tries again.
         return null;
       }
-      if (changed) await persist();
+      if (changed) persist();
       return changed ? snapshot() : null;
     },
     /**
@@ -321,7 +512,12 @@ export function createWordBackend() {
       // page (every tab, or just that tab), then put the view back.
       const exportView = which === "all" ? { mode: "all" } : { mode: "single", activeId: which };
       const pick = which === "all" || !canHide ? which : "page";
-      const show = (v) => Word.run(async (c) => W.applyView(c, await model(c), v));
+      const show = (v) =>
+        Word.run(async (c) => {
+          const m = await model(c);
+          await W.applyView(c, m, v);
+          settled(m);
+        });
       try {
         if (canHide) await show(exportView);
         // On a Mac, add-ins can't save files to disk, so the export opens as a
@@ -348,11 +544,18 @@ export function createWordBackend() {
             const m = await model(c);
             await apply(c, m);
             remember(m);
+            settled(m);
           });
       }
     },
+    /** `cb(error)` when writing after a change failed (the change may not be kept). */
+    onLaterError(cb) {
+      onLaterError = cb;
+    },
     onSelectionChanged(cb) {
-      Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, cb);
+      Office.context.document.addHandlerAsync(Office.EventType.DocumentSelectionChanged, (e) => {
+        if (performance.now() >= quietUntil) cb(e);
+      });
     },
   };
   for (const k of ["load", "select", "add", "rename", "duplicate", "remove", "move", "setMode", "revealAll", "poll", "exportAs"]) {

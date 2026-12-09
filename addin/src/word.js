@@ -21,10 +21,12 @@
 //   The tab list (order, names, and what is on the page) is a small custom XML
 //   part too (INDEX_NS).
 //
-// Safety rule: whatever leaves the page is stored first, in the same batch.
+// Safety rule: whatever leaves the page is kept. The careful way (render) stores
+// it in the same batch; the quick way (quickSwitch) reads it in the batch that
+// changes the page and stores it right after, before anything else happens.
 
 import { TAB_PREFIX, DIV_PREFIX } from "./docx.js";
-import { esc, toStored, forBody, wrapped, dividerXml, outsideText, MARKER_PREFIX } from "./ooxml.js";
+import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, MARKER_PREFIX } from "./ooxml.js";
 
 export const newId = () => Math.random().toString(36).slice(2, 10);
 
@@ -137,7 +139,8 @@ async function unhideAll(context, s) {
     cc.font.hidden = false;
     cc.getRange("Whole").font.hidden = false;
   }
-  await context.sync();
+  // No sync of its own: this goes to Word with the next batch, which comes right
+  // after (reads queued after it see the unhidden text).
 }
 
 function nextTabName(order) {
@@ -150,6 +153,13 @@ function nextTabName(order) {
 // The tab list only changes when the add-in writes it, so it is read once and
 // then remembered, as long as the same part is there.
 let indexCache = null;
+
+// The content of every stored copy the add-in has read or written, by part id.
+// Parts are only changed by the add-in (Undo leaves them alone), so a part id
+// always holds the same content. With it, a tab can go onto the page without
+// first asking Word for its stored copy.
+const storedCache = new Map();
+export const cachedStored = (m, id) => (m.pending.has(id) ? m.pending.get(id) : m.store.has(id) ? storedCache.get(m.store.get(id)) : undefined);
 
 /**
  * Reads and repairs the document. Returns the model:
@@ -172,9 +182,17 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     parts = context.document.customXmlParts;
     parts.load("items/id,items/namespaceUri");
     marks = body.getRange("Whole").getBookmarks(true, true);
-    body.load("text");
   }
   await context.sync();
+  // The page's text only matters when one tab shows without its marker (Undo may
+  // have put another tab's page back); then it is read, as a fingerprint.
+  let pageText = "";
+  const pageMarkers = marks ? marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)) : [];
+  if (useParts && !pageMarkers.length && !ccs.items.some((c) => (c.tag || "").startsWith(TAB_PREFIX))) {
+    const raw = body.getOoxml();
+    await context.sync();
+    pageText = textSignature(raw.value);
+  }
 
   const m = {
     useParts,
@@ -190,9 +208,9 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     version: 0,
     shown: null,
     indexText: "",
-    // Page markers (bookmarks) on the page, and the page's text (to recognise a page put back by Undo).
-    marks: marks ? marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)) : [],
-    pageText: useParts ? body.text : "",
+    // Page markers (bookmarks) on the page, and the page's text fingerprint (to recognise a page put back by Undo).
+    marks: pageMarkers,
+    pageText,
   };
 
   // Copies of a tab on the page (e.g. copy/paste in Word) get their own id.
@@ -258,7 +276,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
   }
 
   // A document from before custom XML parts (hidden text): make everything visible.
-  if (useParts && m.indexId === null && m.s.tabs.length) await unhideAll(context, m.s);
+  if (useParts && m.indexId === null && m.s.tabs.length) unhideAll(context, m.s);
 
   const order = [];
   const seen = new Set();
@@ -310,7 +328,21 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     const hasMark = (id) => marked.has(markerName(id).toLowerCase());
     let page = null;
     if (inList(m.shown) && hasMark(m.shown)) page = m.shown;
-    else page = list.find((e) => hasMark(e.id))?.id || (inList(m.shown) ? m.shown : null);
+    else page = list.find((e) => hasMark(e.id))?.id || null;
+    // A marker of a tab the list doesn't know: a tab that went onto the page
+    // while its list was not written yet (Word or the panel stopped in between).
+    // The page is that tab; it must not be taken for the tab the list says.
+    if (!page) {
+      const known = new Set(list.map((e) => markerName(e.id).toLowerCase()));
+      const stray = m.marks.find((n) => !known.has(n.toLowerCase()));
+      if (stray) {
+        page = stray.slice(MARKER_PREFIX.length);
+        for (const e of list) if (!seen.has(e.id)) add(e.id, e.name);
+        add(page, nextTabName(order));
+        order[order.length - 1].found = true;
+      }
+    }
+    if (!page && inList(m.shown)) page = m.shown;
     if (!page && list.length) page = inList(activeId) ? activeId : list[0].id;
     m.pageMarked = !!page && hasMark(page);
     for (const e of list) if (!seen.has(e.id)) add(e.id, e.name);
@@ -383,16 +415,21 @@ function queueStore(context, m, contents /* Map id -> stored */) {
     if (!e) continue;
     const p = parts.add(storeXml(id, e.name, stored));
     p.load("id");
-    added.push([id, p]);
+    added.push([id, p, stored]);
     // The old copy goes only after the new one is in (same batch, in order).
     if (m.store.has(id)) parts.getItem(m.store.get(id)).delete();
   }
-  for (const pid of m.dropParts) parts.getItem(pid).delete();
+  for (const pid of m.dropParts) {
+    parts.getItem(pid).delete();
+    storedCache.delete(pid);
+  }
   m.dropParts = [];
   return () => {
-    for (const [id, p] of added) {
+    for (const [id, p, stored] of added) {
       m.store.set(id, p.id);
-      m.pending.delete(id);
+      storedCache.set(p.id, stored);
+      // Changed again since (a newer page went into pending): keep the newer one.
+      if (m.pending.get(id) === stored) m.pending.delete(id);
     }
   };
 }
@@ -439,7 +476,6 @@ async function render(context, m, target, cursor) {
   const before = m.layout === "single" ? m.pageId : null;
   if (m.layout === "single") {
     if (m.pageId) fromPage.set(m.pageId, body.getOoxml());
-    if (m.useParts) body.load("text");
   } else {
     for (const t of m.s.tabs) fromPage.set(t.id, t.cc.getRange("Whole").getOoxml());
   }
@@ -448,12 +484,16 @@ async function render(context, m, target, cursor) {
   const whole = m.layout !== "single" && m.s.tabs.length ? body.getOoxml() : null;
   const need = target === "all" ? m.order.map((e) => e.id) : [target];
   const fromStore = new Map();
+  const known = new Map();
   for (const id of need) {
     if (fromPage.has(id) || m.pending.has(id) || !m.store.has(id)) continue;
-    fromStore.set(id, parts.getItem(m.store.get(id)).getXml());
+    const c = storedCache.get(m.store.get(id));
+    if (c !== undefined) known.set(id, c);
+    else fromStore.set(id, parts.getItem(m.store.get(id)).getXml());
   }
   if (fromPage.size || fromStore.size) await context.sync();
-  const fromText = before && m.useParts ? body.text : null;
+  // Fingerprints of what goes off the page and what comes on (not Word's text of the page: slow on long pages).
+  const fromText = before && m.useParts && fromPage.has(before) ? textSignature(fromPage.get(before).value) : null;
   const content = new Map();
   const toStore = new Map(m.pending);
   for (const [id, r] of fromPage) {
@@ -462,7 +502,12 @@ async function render(context, m, target, cursor) {
     if (m.order.some((e) => e.id === id)) toStore.set(id, s);
   }
   for (const [id, s] of m.pending) if (!content.has(id)) content.set(id, s);
-  for (const [id, r] of fromStore) content.set(id, parseStore(r.value).stored);
+  for (const [id, s] of known) content.set(id, s);
+  for (const [id, r] of fromStore) {
+    const s = parseStore(r.value).stored;
+    storedCache.set(m.store.get(id), s);
+    content.set(id, s);
+  }
   const restore = new Map(content);
   if (whole) {
     // Content outside the markers goes with the tab before it, so nothing is lost.
@@ -492,10 +537,7 @@ async function render(context, m, target, cursor) {
     m.pageId = null;
   } else {
     body.insertOoxml(forBody(content.get(target) || EMPTY), "Replace");
-    if (m.useParts) {
-      body.getRange("Start").insertBookmark(markerName(target));
-      body.load("text");
-    }
+    if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
     m.pageId = target;
@@ -514,7 +556,9 @@ async function render(context, m, target, cursor) {
   m.marks = m.layout === "single" && m.useParts ? [markerName(target)] : [];
   m.s = target === "all" ? await readTabs(context) : { tabs: [], dividers: new Map(), order: [] };
   // What went off the page and what came on (Undo in Word can swap them back).
-  return before && m.layout === "single" && m.useParts ? { from: before, fromText, to: target, toText: body.text } : null;
+  if (!(before && m.layout === "single" && m.useParts)) return null;
+  m.pageText = textSignature(content.get(target) || EMPTY);
+  return { from: before, fromText, to: target, toText: m.pageText };
 }
 
 function wellFormed(xml) {
@@ -584,6 +628,171 @@ async function ensureDividers(context, m, wanted) {
     }
   }
   m.s = s;
+}
+
+// ---- the quick way: one round trip -----------------------------------------------------------
+// Every call to Word is a round trip, and Word answers slowly (100-200 ms) when
+// another call came just before. So while one tab shows, switching the page is a
+// single batch: it reads what is on the page and puts the next tab there. The
+// stored copy of the tab that left and the tab list are written right after
+// (saveModel), without anyone waiting for them. Until then the tab that left is
+// kept in memory (the caller keeps it until it is stored) and in Word's Undo.
+// The batch also reads what it needs to check that the page was what the model
+// says; if it wasn't (Undo in Word, not noticed yet), the page is put back as it
+// was and the caller takes the careful way (ensureModel + applyView).
+
+/** Can the quick way be used? One tab shows, and the model is the add-in's own. */
+export const canQuick = (m) => !!m && m.useParts && m.layout === "single" && !!m.pageId && !!m.indexId && !m.relayout;
+
+/**
+ * Was the page what the model says, judging by what the batch read?
+ * `r`: { tags: content control tags, parts: [{ id, ns }], marks: page marker names }.
+ * Undo in Word changes the page, never the parts, but the parts are checked too.
+ */
+export function pageMatches(m, r) {
+  if (r.tags.some((t) => (t || "").startsWith(TAB_PREFIX))) return false;
+  const marks = r.marks.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)).map((n) => n.toLowerCase());
+  if (marks.length > 1 || (marks.length === 1 && marks[0] !== markerName(m.pageId).toLowerCase())) return false;
+  let index = 0;
+  const present = new Set();
+  for (const p of r.parts) {
+    const ns = p.ns || "";
+    if (ns === INDEX_NS) {
+      if (p.id !== m.indexId) return false;
+      index++;
+    } else if (ns === LEGACY_NS) return false;
+    else if (ns.startsWith(STORE_NS)) {
+      // Each stored copy is the one the model knows (or one it is about to drop).
+      if (m.store.get(ns.slice(STORE_NS.length)) !== p.id && !m.dropParts.includes(p.id)) return false;
+      present.add(p.id);
+    }
+  }
+  return index === 1 && [...m.store.values()].every((pid) => present.has(pid));
+}
+
+/**
+ * One round trip: puts `target` on the page (`content`: its stored content), or,
+ * with `content` null, keeps the page and only gives it `target`'s marker (a copy
+ * of the tab on the page). `check(reads)` says whether the page was what the
+ * model says; if not, the page is put back and this returns { ok: false }.
+ * Returns { ok, left: stored content of what was on the page, fromText, toText }
+ * (text fingerprints, see textSignature).
+ * Changes the model only when ok. Writes no parts (see saveModel).
+ */
+export async function quickSwitch(context, m, target, content, { cursor = false, check = () => true } = {}) {
+  const doc = context.document;
+  const body = doc.body;
+  // Reads first: they see the page as it was. Everything about the page (its
+  // markers, content controls, a fingerprint of its text) comes from its XML:
+  // asking Word for a long page's text or bookmarks takes it far longer.
+  const parts = doc.customXmlParts;
+  parts.load("items/id,items/namespaceUri");
+  const page = body.getOoxml();
+  const writePage = () => {
+    for (const n of m.marks) doc.deleteBookmark(n);
+    if (content !== null) {
+      body.clear();
+      // A cleared page is one empty Normal paragraph, the same as an empty tab
+      // (checked in Word), so an empty tab needs no insert.
+      if (content !== EMPTY) body.insertOoxml(forBody(content), "Replace");
+    }
+    body.getRange("Start").insertBookmark(markerName(target));
+    if (cursor) body.getRange("Start").select();
+  };
+  // Reading a long page and inserting another in the same batch takes Word about
+  // twice as long as the two batches apart (measured: 1000 ms vs 450 ms for 120
+  // pages), so with a long page on either side the page is read first, then changed.
+  const split = content !== null && content !== EMPTY && (isLong(cachedStored(m, m.pageId)) || isLong(content));
+  if (!split) writePage();
+  let failed = null;
+  try {
+    await context.sync();
+  } catch (e) {
+    failed = e;
+  }
+  let reads = null;
+  try {
+    const onPage = pageMarks(page.value);
+    reads = {
+      tags: onPage.tags,
+      parts: parts.items.map((p) => ({ id: p.id, ns: p.namespaceUri })),
+      marks: onPage.markers,
+      text: textSignature(page.value),
+      raw: page.value,
+    };
+  } catch (e) {
+    // A read failed, so nothing after it ran: the page is as it was.
+    throw failed || e;
+  }
+  const ok = !failed && pageMatches(m, reads) && check(reads);
+  if (split) {
+    if (failed) throw failed; // only reads ran: nothing changed
+    if (!ok) return { ok: false };
+    writePage();
+    try {
+      await context.sync();
+    } catch (e) {
+      failed = e;
+    }
+  }
+  if (failed || !ok) {
+    // The page goes back as it was. If Word fails at that too, try again: the
+    // page's content is only in this batch's read now (and in Word's Undo).
+    for (let i = 0; ; i++) {
+      try {
+        await putPageBack(context, reads, target, content !== null);
+        break;
+      } catch (e) {
+        if (i >= 4) throw e;
+        await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+      }
+    }
+    if (failed) throw failed;
+    return { ok: false };
+  }
+  m.marks = [markerName(target)];
+  m.pageMarked = true;
+  m.pageId = target;
+  m.pageText = content === null ? reads.text : textSignature(content);
+  return { ok: true, left: toStored(reads.raw), fromText: reads.text, toText: m.pageText };
+}
+
+// A page this long (its package, in characters; about 50 pages of text) is read
+// and changed in two batches. Unknown counts as long.
+const LONG = 200000;
+const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
+
+// The page as the quick batch found it (its content and its markers).
+async function putPageBack(context, reads, target, replaced) {
+  const body = context.document.body;
+  context.document.deleteBookmark(markerName(target));
+  if (replaced) {
+    body.clear();
+    body.insertOoxml(reads.raw, "Replace");
+  }
+  for (const n of reads.marks) if (n.toLowerCase().startsWith(MARKER_PREFIX)) body.getRange("Start").insertBookmark(n);
+  await context.sync();
+}
+
+/** Writes what the model still has to write: stored copies (m.pending), parts to drop, the tab list. */
+export async function saveModel(context, m) {
+  if (!m.useParts) return;
+  // (A new tab or a copy on the page is stored too: Undo in Word can take it off the page.)
+  if (!m.pending.size && !m.dropParts.length && indexXml(m.order, 0, shownNow(m)) === m.indexText) return;
+  const doneStore = queueStore(context, m, m.pending);
+  const doneIndex = queueIndex(context, m);
+  await context.sync();
+  doneStore();
+  doneIndex();
+}
+
+/** Reads the stored copies not known yet, so tabs can go onto the page in one round trip. */
+export async function prefetchStored(context, m) {
+  const reads = [];
+  for (const pid of m.store.values()) if (!storedCache.has(pid)) reads.push([pid, context.document.customXmlParts.getItem(pid).getXml()]);
+  if (!reads.length) return;
+  await context.sync();
+  for (const [pid, r] of reads) storedCache.set(pid, parseStore(r.value).stored);
 }
 
 // ---- tab actions --------------------------------------------------------------------------------
@@ -675,6 +884,17 @@ export async function goToTab(context, m, id) {
     await context.sync();
     return;
   }
+  // The tab's marker is known from the last look at the page: one round trip.
+  const t = m.s.tabs.find((x) => x.id === id);
+  if (t) {
+    try {
+      t.cc.getRange("Start").select();
+      await context.sync();
+      return;
+    } catch (e) {
+      /* the marker changed since: look it up */
+    }
+  }
   const cc = context.document.contentControls.getByTag(TAB_PREFIX + id).getFirstOrNullObject();
   cc.load("isNullObject");
   await context.sync();
@@ -705,19 +925,28 @@ export async function tabAtSelection(context) {
 
 /**
  * A quick look at the page while one tab shows (after the user typed or clicked):
- * { marks: page bookmarks, wrapped: tab ids in markers on the page, text }.
+ * { marks: page bookmarks, wrapped: tab ids in markers on the page, text: fingerprint or null }.
+ * It runs while the user types, so it asks Word for little: the bookmarks at the
+ * start of the page (where the marker is). Only without a marker there does it
+ * read the whole page (for every bookmark and a fingerprint of its text).
  */
 export async function peek(context) {
   const body = context.document.body;
-  const marks = body.getRange("Whole").getBookmarks(true, true);
+  let marks = body.getRange("Start").getBookmarks(true, true);
   const ccs = body.contentControls;
   ccs.load("items/tag");
-  body.load("text");
   await context.sync();
+  const ours = (names) => names.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX));
+  let text = null;
+  if (!ours(marks.value).length) {
+    marks = body.getRange("Whole").getBookmarks(true, true);
+    const raw = body.getOoxml();
+    await context.sync();
+    text = textSignature(raw.value);
+  }
   return {
-    text: body.text,
-    marks: marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)),
+    text,
+    marks: ours(marks.value),
     wrapped: ccs.items.map((c) => c.tag || "").filter((t) => t.startsWith(TAB_PREFIX)).map((t) => t.slice(TAB_PREFIX.length)),
   };
 }
-

@@ -13,6 +13,9 @@
 // Options: --runs 5  --tabs 3  --paras 30  --adds 5  --selects 4  --gap 1200
 //          --cached (the document already remembers its tab list, like one used with the panel before)
 //          --keep-open (leave the last document open)  --verbose (print the panel's log)
+//          --screen (also measure when the page really changes on screen: watches the test
+//                      document's window, even behind other windows, with scripts/wincap.swift;
+//                      needs Xcode's command line tools and Screen Recording permission)
 //          --selftest (instead of measuring, run the full self-test of addin/src/selftest.js
 //                      on this checkout's code, in a one-tab document)
 //          --script file.js (instead of measuring, run that module's default export in the panel:
@@ -22,7 +25,7 @@ import https from "node:https";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
@@ -202,7 +205,11 @@ function startServer() {
       const url = new URL(req.url, "https://localhost");
       const p = url.pathname;
       if (p === "/api/bench/config")
-        return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs, selftest: flag("selftest"), script: !!scriptArg, raw: flag("raw") }), "application/json");
+        return send(res, 200, JSON.stringify({ adds: opt.adds, selects: opt.selects, gapMs: opt.gapMs, selftest: flag("selftest"), script: !!scriptArg, raw: flag("raw"), screen: flag("screen") }), "application/json");
+      if (req.method === "POST" && p === "/api/bench/capture") {
+        startCapture();
+        return send(res, 204, "");
+      }
       if (p === "/api/bench/script.js" && scriptArg) return send(res, 200, fs.readFileSync(scriptArg), "text/javascript");
       if (req.method === "POST" && p === "/api/bench/osa") {
         let body = "";
@@ -233,8 +240,62 @@ function startServer() {
 }
 
 // ---- one run ------------------------------------------------------------------------------------
+// ---- --screen: when the page really changes ---------------------------------------------------
+// scripts/wincap.swift watches the test document's window and prints a line for
+// every frame Word draws: wall-clock ms, how many of 20 bands of the page changed
+// (3+ is the page changing; 1 is the blinking cursor), and whether the pane did.
+const WINCAP = path.join(OUT, "wincap");
+let capture = null; // { proc, frames: [{ t, bands, pane }], title }
+let currentDoc = null;
+
+async function buildWincap() {
+  const src = path.join(ROOT, "scripts", "wincap.swift");
+  if (fs.existsSync(WINCAP) && fs.statSync(WINCAP).mtimeMs >= fs.statSync(src).mtimeMs) return;
+  fs.mkdirSync(OUT, { recursive: true });
+  console.log("Building scripts/wincap.swift (once)...");
+  await run("swiftc", ["-O", src, "-o", WINCAP]);
+}
+
+function startCapture() {
+  stopCapture();
+  const frames = [];
+  const proc = spawn(WINCAP, ["600", "350", path.basename(currentDoc, ".docx")]);
+  let buf = "";
+  proc.stdout.on("data", (d) => {
+    buf += d;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      const m = /^([\d.]+) (\d+) (\S+)/.exec(line);
+      if (m) frames.push({ t: Number(m[1]), bands: Number(m[2]), pane: m[3] === "PANE" });
+      else if (/ERROR|NO WORD/.test(line)) console.warn("  screen capture: " + line);
+    }
+  });
+  capture = { proc, frames };
+}
+
+function stopCapture() {
+  if (capture) capture.proc.kill();
+  const c = capture;
+  capture = null;
+  return c;
+}
+
+// For each add and switch: ms from the click until the page changed on screen
+// (null when nothing visible changed, e.g. adding a tab after an empty one).
+function screenTimes(r, frames) {
+  const acts = [...(r.add || []), ...(r.select || [])].filter((a) => a.at).sort((a, b) => a.at - b.at);
+  acts.forEach((a, i) => {
+    const end = acts[i + 1]?.at ?? Infinity;
+    const f = frames.find((x) => x.bands >= 3 && x.t >= a.at && x.t < end);
+    a.screenMs = f ? Math.round(f.t - a.at) : null;
+  });
+}
+
 async function oneRun(i, dir) {
   const file = path.join(dir, `wta-bench-${Date.now()}-${i}.docx`);
+  currentDoc = file;
   await makeDocument(file);
   const result = new Promise((resolve, reject) => {
     const t = setTimeout(
@@ -250,12 +311,23 @@ async function oneRun(i, dir) {
   await run("open", ["-a", "Microsoft Word", file]);
   try {
     const r = await result;
+    // macOS slows Word down when it is not the front app (Word then answers the
+    // panel in ~100 ms steps), so such numbers are not what a user in Word sees.
+    r.wordInFront = await osaRun('tell application "System Events" to get name of first process whose frontmost is true')
+      .then((n) => n === "Microsoft Word")
+      .catch(() => undefined);
     if (r.selftest || flag("selftest") || scriptArg) return r;
     if (!r.load) throw new Error("The panel did not load: " + r.errors.join("; "));
     r.load.openToTabsShown = Math.round(r.load.tabsShownEpoch - openedAt);
     r.load.openToPanelStart = Math.round(r.startedAt - openedAt);
+    const cap = stopCapture();
+    if (flag("screen")) {
+      if (cap) screenTimes(r, cap.frames);
+      else r.errors.push("--screen: no capture (is Screen Recording allowed for this terminal?)");
+    }
     return r;
   } finally {
+    stopCapture();
     waiting = null;
     if (!(flag("keep-open") && i === opt.runs - 1)) {
       await osaRun(
@@ -293,6 +365,12 @@ function summarize(runs) {
   const okSelects = (r) => r.select.filter((a) => a.ok);
   put("add.ms", runs.flatMap((r) => okAdds(r).map((a) => a.ms)));
   put("select.ms", runs.flatMap((r) => okSelects(r).map((a) => a.ms)));
+  // Until Word has stored everything as well (the next change waits for this).
+  put("add.settledMs", runs.flatMap((r) => okAdds(r).map((a) => a.settledMs ?? a.ms)));
+  put("select.settledMs", runs.flatMap((r) => okSelects(r).map((a) => a.settledMs ?? a.ms)));
+  // --screen: until the page really changed on screen.
+  put("add.screenMs", runs.flatMap((r) => okAdds(r).map((a) => a.screenMs)));
+  put("select.screenMs", runs.flatMap((r) => okSelects(r).map((a) => a.screenMs)));
   // Where the time goes.
   for (const k of ["htmlReceived", "domContentLoaded", "main-js", "office-ready"]) put("load.mark." + k, runs.map((r) => r.load.marks[k]));
   const keys = (pick) => [...new Set(runs.flatMap(pick))];
@@ -361,6 +439,7 @@ async function main() {
   if (flag("setup")) return setup();
   if (flag("selftest")) return selftest();
   if (scriptArg) return script();
+  if (flag("screen")) await buildWincap();
   const server = await startServer();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wta-bench-"));
   console.log(`Bench: ${opt.runs} runs, ${opt.tabs} tabs x ${opt.paras} paragraphs, ${opt.adds} adds, ${opt.selects} tab switches per run${opt.cached ? ", cached tab list" : ""}`);
@@ -391,6 +470,8 @@ async function main() {
   console.log("");
   printTable(metrics, baseline);
   if (saved && !baseline) console.log("\n(Not compared: the baseline was made with other options or an older version of this bench.)");
+  if (runs.some((r) => r.wordInFront === false))
+    console.log("\nWord was not the front app during some runs: macOS slows it down then, so these numbers are higher than in use. Keep Word in front while measuring.");
   const failed = runs.some((r) => !r.ok);
   if (failed) console.log("\nSome steps failed (see the errors above); the numbers are not reliable.");
   if (flag("baseline") && failed) console.log("Baseline not saved.");
