@@ -443,27 +443,24 @@ export function startApp(api, { root = document.getElementById("app"), platform 
 
   // After the user types or clicks in Word (once they pause): notice Undo bringing
   // back another tab, and follow the cursor in "Show all tabs". This only reads;
-  // it never moves the cursor or the selection. Every look is a call into Word,
-  // which competes with Word drawing the page, so the panel looks only after the
-  // user did something, when they come back to the panel, and otherwise rarely.
+  // it never moves the cursor or the selection. No periodic timer runs while you
+  // read or scroll — every call into Word competes with Word drawing the page.
   let pollTimer;
   let pollAt = 0;
   const poll = (deep) => {
     if (drag || state.renamingId || openMenu || document.hidden) return;
+    if (api.needsPoll && !api.needsPoll()) return;
     pollAt = Date.now();
     run(() => api.poll({ deep }), { quiet: true, silent: true, label: "poll" });
   };
   api.onSelectionChanged?.(() => {
+    if (api.needsPoll && !api.needsPoll()) return;
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => poll(true), 1000);
   });
   root.addEventListener("pointerenter", () => {
-    if (Date.now() - pollAt > 2000) poll(false);
+    if (Date.now() - pollAt > 5000) poll(false);
   });
-  // Word sends no event for Undo, so also look now and then.
-  setInterval(() => {
-    if (Date.now() - pollAt > 14000) poll(false);
-  }, 15000);
 
   if (platform) document.documentElement.dataset.platform = platform;
   // Draw the tabs saved with the document right away, then again as soon as Word

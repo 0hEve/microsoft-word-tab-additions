@@ -98,13 +98,36 @@ export function textSignature(pkgXml) {
 
 // Word gives paragraphs new ids (w14:paraId, w:rsid...) and the settings a new
 // session id each time content goes through it; they say nothing about the content.
-const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>/g;
+const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>| w:fontKey="[^"]*"/g;
+
+/** Normalizes line endings so XML read through DOMParser (\n) matches body.getOoxml() (\r\n). */
+const normEol = (s) => (s.includes("\r") ? s.replace(/\r\n?/g, "\n") : s);
+
+/** True when a package (or XML-escaped stored tab) carries embedded .odttf font binaries. */
+export function hasEmbeddedFonts(xml) {
+  return /\/word\/fonts\/|obfuscatedFont|(?:<|&lt;)w:embed(?:Regular|Bold|Italic|BoldItalic)\b/i.test(xml);
+}
+
+/**
+ * Drops embedded font binaries from a body.getOoxml() package. When a document has
+ * "Embed fonts in the file" enabled, Word duplicates all embedded .odttf fonts
+ * (often 8-10 MB) into every body.getOoxml() call with fresh random fontKey GUIDs.
+ * The host document already holds those fonts, so stored tabs only need the font
+ * declarations in fontTable.xml, not the duplicated binaries or random fontKeys.
+ */
+export function stripEmbeddedFonts(pkgXml) {
+  if (!hasEmbeddedFonts(pkgXml)) return pkgXml;
+  return pkgXml
+    .replace(/<pkg:part\b[^>]*?pkg:name="\/word\/fonts\/[^"]*"[^>]*>[\s\S]*?<\/pkg:part>/gi, "")
+    .replace(/<pkg:part\b[^>]*?pkg:name="\/word\/_rels\/fontTable\.xml\.rels"[^>]*>[\s\S]*?<\/pkg:part>/gi, "")
+    .replace(/<w:embed(?:Regular|Bold|Italic|BoldItalic)\b[^>]*\/>/g, "");
+}
 
 /** Is this the same stored content, apart from the ids Word renews on every round trip? */
 export function sameStored(a, b) {
   if (a === b) return true;
   if (a == null || b == null) return false;
-  return a.replace(VOLATILE, "") === b.replace(VOLATILE, "");
+  return normEol(a).replace(VOLATILE, "") === normEol(b).replace(VOLATILE, "");
 }
 
 /**
@@ -143,9 +166,9 @@ export function dropLastEmptyParagraph(content) {
   return m ? content.slice(0, m.index) : content;
 }
 
-/** A tab's content as stored: a package with plain body content. */
+/** A tab's content as stored: a package with plain body content, no duplicated embedded fonts. */
 export function toStored(pkgXml) {
-  const b = splitBody(pkgXml);
+  const b = splitBody(normEol(stripEmbeddedFonts(pkgXml)));
   b.content = stripMarkers(unwrapOurs(b.content));
   return joinBody(b);
 }

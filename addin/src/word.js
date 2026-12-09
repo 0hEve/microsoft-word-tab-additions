@@ -26,7 +26,7 @@
 // changes the page and stores it right after, before anything else happens.
 
 import { TAB_PREFIX, DIV_PREFIX } from "./docx.js";
-import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, MARKER_PREFIX } from "./ooxml.js";
+import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, hasEmbeddedFonts, MARKER_PREFIX } from "./ooxml.js";
 
 export const newId = () => Math.random().toString(36).slice(2, 10);
 
@@ -224,6 +224,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     // Page markers (bookmarks) on the page, and the page's text fingerprint (to recognise a page put back by Undo).
     marks: pageMarkers,
     pageText,
+    rawLong: false, // true when body.getOoxml() itself is large (e.g. embedded fonts in the document)
   };
 
   // Copies of a tab on the page (e.g. copy/paste in Word) get their own id.
@@ -436,6 +437,7 @@ function queueStore(context, m, contents /* Map id -> stored */) {
   if (!m.useParts) return () => {};
   const parts = context.document.customXmlParts;
   const added = [];
+  const replaced = [];
   for (const [id, stored] of contents) {
     const e = m.order.find((x) => x.id === id);
     if (!e) continue;
@@ -443,7 +445,11 @@ function queueStore(context, m, contents /* Map id -> stored */) {
     p.load("id");
     added.push([id, p, stored]);
     // The old copy goes only after the new one is in (same batch, in order).
-    if (m.store.has(id)) parts.getItem(m.store.get(id)).delete();
+    if (m.store.has(id)) {
+      const oldPid = m.store.get(id);
+      parts.getItem(oldPid).delete();
+      replaced.push(oldPid);
+    }
   }
   for (const pid of m.dropParts) {
     parts.getItem(pid).delete();
@@ -451,6 +457,7 @@ function queueStore(context, m, contents /* Map id -> stored */) {
   }
   m.dropParts = [];
   return () => {
+    for (const pid of replaced) storedCache.delete(pid);
     for (const [id, p, stored] of added) {
       m.store.set(id, p.id);
       storedCache.set(p.id, stored);
@@ -739,8 +746,8 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
   };
   // Reading a long page and inserting another in the same batch takes Word about
   // twice as long as the two batches apart (measured: 1000 ms vs 450 ms for 120
-  // pages), so with a long page on either side the page is read first, then changed.
-  const split = content !== null && content !== EMPTY && (isLong(leaving) || isLong(content));
+  // pages), so with a long page (or embedded fonts) on either side the page is read first, then changed.
+  const split = content !== null && content !== EMPTY && (m.rawLong || isLong(leaving) || isLong(content));
   if (!split) writePage();
   let failed = null;
   try {
@@ -789,6 +796,7 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
     return { ok: false };
   }
   doneIndex();
+  if (reads.raw.length > LONG) m.rawLong = true;
   for (const pid of m.dropParts) storedCache.delete(pid);
   m.dropParts = [];
   m.marks = [markerName(target)];
@@ -815,11 +823,13 @@ async function putPageBack(context, reads, target, replaced) {
   await context.sync();
 }
 
+/** True when the model still has stored copies, drops, or tab-list updates to write to Word. */
+export const needsSave = (m) =>
+  !!m && m.useParts && (m.pending.size > 0 || m.dropParts.length > 0 || indexXml(m.order, 0, shownNow(m), m.gone) !== m.indexText);
+
 /** Writes what the model still has to write: stored copies (m.pending), parts to drop, the tab list. */
 export async function saveModel(context, m) {
-  if (!m.useParts) return;
-  // (A new tab or a copy on the page is stored too: Undo in Word can take it off the page.)
-  if (!m.pending.size && !m.dropParts.length && indexXml(m.order, 0, shownNow(m), m.gone) === m.indexText) return;
+  if (!needsSave(m)) return;
   const doneStore = queueStore(context, m, m.pending);
   const doneIndex = queueIndex(context, m);
   await context.sync();
@@ -827,13 +837,32 @@ export async function saveModel(context, m) {
   doneIndex();
 }
 
-/** Reads the stored copies not known yet, so tabs can go onto the page in one round trip. */
+/**
+ * Reads the stored copies not known yet, so tabs can go onto the page in one round trip.
+ * Also shrinks older stored copies that still carry duplicated embedded fonts, once.
+ */
 export async function prefetchStored(context, m) {
   const reads = [];
-  for (const pid of m.store.values()) if (!storedCache.has(pid)) reads.push([pid, context.document.customXmlParts.getItem(pid).getXml()]);
+  for (const [id, pid] of m.store) if (!storedCache.has(pid)) reads.push([id, pid, context.document.customXmlParts.getItem(pid).getXml()]);
   if (!reads.length) return;
   await context.sync();
-  for (const [pid, r] of reads) storedCache.set(pid, parseStore(r.value).stored);
+  let slimmed = 0;
+  for (const [id, pid, r] of reads) {
+    const raw = r.value;
+    const stored = parseStore(raw).stored;
+    storedCache.set(pid, stored);
+    if (hasEmbeddedFonts(raw)) {
+      m.rawLong = true;
+      if (!m.pending.has(id)) {
+        m.pending.set(id, stored);
+        slimmed++;
+      }
+    }
+  }
+  if (slimmed) {
+    note("slim: shrunk " + slimmed + " stored tab(s) (removed duplicated embedded fonts)");
+    await saveModel(context, m);
+  }
 }
 
 // ---- tab actions --------------------------------------------------------------------------------
@@ -995,9 +1024,14 @@ export async function peek(context, { deep = false } = {}) {
   let text = null;
   if (!ours(marks.value).length) {
     marks = body.getRange("Whole").getBookmarks(true, true);
-    const raw = deep ? body.getOoxml() : null;
     await context.sync();
-    if (raw) text = textSignature(raw.value);
+    // Only read the full page XML when no marker exists anywhere on the page
+    // (a moved marker still identifies the tab without paying for getOoxml()).
+    if (!ours(marks.value).length && deep) {
+      const raw = body.getOoxml();
+      await context.sync();
+      text = textSignature(raw.value);
+    }
   }
   return { text, marks: ours(marks.value), wrapped };
 }

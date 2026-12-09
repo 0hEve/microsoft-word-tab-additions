@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph } from "../addin/src/ooxml.js";
+import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph, stripEmbeddedFonts, hasEmbeddedFonts, sameStored } from "../addin/src/ooxml.js";
 import { findSdts } from "../addin/src/docx.js";
 
 // A real package from Word for Mac's body.getOoxml(): two paragraphs, a table,
@@ -134,4 +134,29 @@ test("a text fingerprint ignores how Word splits runs, spaces and line breaks", 
   assert.equal(a, b);
   assert.notEqual(a, textSignature(doc(`<w:p><w:r><w:t>Hello word</w:t></w:r></w:p>`)));
   assert.equal(textSignature(doc(`<w:p><w:r><w:tab/></w:r></w:p>`)), textSignature(doc(`<w:p/>`)));
+});
+
+test("strips duplicated embedded font binaries and random fontKeys while keeping font declarations", () => {
+  const withFonts =
+    `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">\r\n` +
+    `<pkg:part pkg:name="/word/document.xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>Keep me</w:t></w:r></w:p><w:sectPr/></w:body></w:document></pkg:xmlData></pkg:part>\r\n` +
+    `<pkg:part pkg:name="/word/fontTable.xml"><pkg:xmlData><w:fonts><w:font w:name="Times New Roman"><w:family w:val="roman"/><w:embedRegular r:id="rId1" w:fontKey="{1111-AAAA}"/><w:embedBold r:id="rId2" w:fontKey="{2222-BBBB}"/></w:font></w:fonts></pkg:xmlData></pkg:part>\r\n` +
+    `<pkg:part pkg:name="/word/_rels/fontTable.xml.rels"><pkg:xmlData><Relationships><Relationship Id="rId1" Target="fonts/font1.odttf"/></Relationships></pkg:xmlData></pkg:part>\r\n` +
+    `<pkg:part pkg:name="/word/fonts/font1.odttf" pkg:contentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"><pkg:binaryData>AAAAABBBBB</pkg:binaryData></pkg:part>\r\n` +
+    `</pkg:package>`;
+  assert.equal(hasEmbeddedFonts(withFonts), true);
+  const slim = toStored(withFonts);
+  assert.equal(hasEmbeddedFonts(slim), false);
+  assert.doesNotMatch(slim, /odttf|fontTable\.xml\.rels|w:embedRegular|w:embedBold|w:fontKey/);
+  assert.match(slim, /w:name="Times New Roman"/, "font declaration stays");
+  assert.match(slim, /Keep me/, "body content stays");
+  assert.doesNotMatch(slim, /\r/, "line endings normalized to \\n");
+  assert.equal(stripEmbeddedFonts(sample), sample, "packages without embedded fonts are untouched");
+});
+
+test("sameStored ignores CRLF vs LF line-ending differences and renewed fontKeys", () => {
+  const a = `<pkg:package>\r\n<w:p w14:paraId="1"><w:r><w:t>Hi</w:t></w:r></w:p>\r\n<w:embedRegular r:id="rId1" w:fontKey="{AAAA}"/>\r\n</pkg:package>`;
+  const b = `<pkg:package>\n<w:p w14:paraId="2"><w:r><w:t>Hi</w:t></w:r></w:p>\n<w:embedRegular r:id="rId1" w:fontKey="{BBBB}"/>\n</pkg:package>`;
+  assert.equal(sameStored(a, b), true);
+  assert.equal(sameStored(a, b.replace("Hi", "Bye")), false);
 });

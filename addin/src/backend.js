@@ -105,6 +105,9 @@ export function createWordBackend() {
   // (and deleted), to tell which tab the page is.
   let deleted = []; // { id, name, index }
   let swaps = []; // { from, fromText, to, toText }: one tab's page replaced by another's (text fingerprints)
+  // True once this session has changed which tab(s) sit on the page (so Undo
+  // could bring another tab back). Before that, background polling does nothing.
+  let canUndoSwitch = false;
 
   // The model after the last change, so the next change needs no fresh look at
   // the document (W.canQuick, W.quickSwitch). Dropped whenever something may
@@ -118,7 +121,23 @@ export function createWordBackend() {
   const later = [];
   let onLaterError = null;
 
+  // Remember what is already saved in document settings so opening an unchanged
+  // document does not mark it dirty (which triggers an unnecessary AutoSave upload).
+  // When settings do change, write them right away (coalesced, non-blocking) so
+  // they share the tab switch's AutoSave instead of firing a second one mid-scroll.
+  const settingsKey = () => JSON.stringify([view.activeId, view.mode, tabs, true]);
+  let lastPersisted = JSON.stringify([
+    setting(SETTINGS_ACTIVE) || null,
+    setting(SETTINGS_MODE) || null,
+    setting(SETTINGS_TABS) || null,
+    setting("Office.AutoShowTaskpaneWithDocument") === true,
+  ]);
+  let persisting = null;
+  let persistAgain = false;
   function persistNow() {
+    const key = settingsKey();
+    if (key === lastPersisted) return Promise.resolve();
+    lastPersisted = key;
     setting(SETTINGS_ACTIVE, view.activeId);
     setting(SETTINGS_MODE, view.mode);
     // The tab list, so the panel can show it right away next time (see cached()).
@@ -127,21 +146,19 @@ export function createWordBackend() {
     setting("Office.AutoShowTaskpaneWithDocument", true);
     return saveSettings();
   }
-  // Settings are saved a moment after the last change: each save marks the file as
-  // changed, which starts AutoSave (an upload, for a file in the cloud). Nobody waits for it.
-  let persistTimer = null;
   const persist = () => {
-    clearTimeout(persistTimer);
-    persistTimer = setTimeout(() => {
-      persistTimer = null;
-      persistNow();
-    }, 3000);
-  };
-  const persistSoon = () => {
-    if (persistTimer === null) return;
-    clearTimeout(persistTimer);
-    persistTimer = null;
-    persistNow();
+    if (settingsKey() === lastPersisted) return;
+    if (persisting) {
+      persistAgain = true;
+      return;
+    }
+    persisting = persistNow().finally(() => {
+      persisting = null;
+      if (persistAgain) {
+        persistAgain = false;
+        persist();
+      }
+    });
   };
 
   const marked = (marks, id) => marks.some((n) => n.toLowerCase() === W.markerName(id).toLowerCase());
@@ -193,7 +210,10 @@ export function createWordBackend() {
     });
   const apply = (c, m, opts) =>
     span("applyView", async () => {
+      const beforeLayout = m.layout;
+      const beforePage = m.pageId;
       const swap = await W.applyView(c, m, view, opts);
+      if (swap || m.layout !== beforeLayout || m.pageId !== beforePage) canUndoSwitch = true;
       if (swap) swaps = [...swaps.slice(-19), swap];
     });
   const remember = (m) => {
@@ -205,11 +225,12 @@ export function createWordBackend() {
     for (const id of [...unsaved.keys()]) if (!m.pending.has(id)) unsaved.delete(id);
     live = m;
   };
-  // Writes what the model still has to write, after the change.
-  const save = (m) =>
+  // Writes what the model still has to write, after the change (skips Word.run altogether when nothing is pending).
+  const save = (m) => {
+    if (!W.needsSave(m)) return;
     later.push(() =>
       span("save", async () => {
-        if (live !== m) return; // a later look at the document replaced it (and wrote it)
+        if (live !== m || !W.needsSave(m)) return; // a later look at the document replaced it (and wrote it)
         try {
           await Word.run((c) => W.saveModel(c, m));
           settled(m);
@@ -219,6 +240,7 @@ export function createWordBackend() {
         }
       })
     );
+  };
 
   // Re-reads the document, repairs it, and puts the right tab(s) on the page.
   // `onRead` gets the tab list as soon as it is known, before the page is changed.
@@ -335,6 +357,7 @@ export function createWordBackend() {
             unsaved.set(from, r.left);
           }
           swaps = [...swaps.slice(-19), { from, fromText: r.fromText, to: p.target, toText: r.toText }];
+          canUndoSwitch = true;
           view.activeId = p.target;
           remember(m);
           save(m);
@@ -352,6 +375,8 @@ export function createWordBackend() {
     canHide,
     newId: W.newId,
     _getFile: getFile,
+    /** Whether background polling has anything to look for (mode "all" or an undoable page change). */
+    needsPoll: () => view.mode === "all" || !canHide || canUndoSwitch,
     /** Resolves when everything started so far is done, including the work left for after. */
     idle: () => chain,
     /** The tab list saved with the document last time, to draw before Word answers. */
@@ -473,7 +498,7 @@ export function createWordBackend() {
       }),
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
-      persistSoon();
+      persist();
       if (!canHide) return null;
       await Word.run(async (c) => {
         const m = await model(c);
@@ -488,11 +513,12 @@ export function createWordBackend() {
      */
     /** `deep`: after the user did something (a look at the whole page if it has no marker). */
     async poll({ deep = false } = {}) {
+      if (view.mode !== "all" && canHide && !canUndoSwitch) return null;
       let changed = false;
       try {
         await Word.run(async (c) => {
           if (view.mode !== "all" && canHide) {
-            const p = await W.peek(c, { deep });
+            const p = await W.peek(c, { deep: deep && swaps.length > 0 });
             // Undo put every tab back on the page (it undid leaving "Show all tabs").
             const allBack = p.wrapped.length && tabs.every((t) => p.wrapped.includes(t.id));
             // Undo (or Redo) brought another tab's page back.

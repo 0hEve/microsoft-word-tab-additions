@@ -78,6 +78,7 @@ test("switching tabs: one round trip, and an unchanged tab is not stored again",
   const before = partOf(first);
   c = await counted(() => api.select("t2"));
   assert.equal(c.blocking, 1);
+  assert.equal(c.total, 1, "no post-switch Word.run when leaving an unchanged tab");
   assert.equal(fake.text(), "beta");
   assert.equal(partOf(first), before, "Tab 1 did not change, so its stored copy is not written again");
   assert.equal(index(fake).shown, "t2", "the list says which tab is on the page");
@@ -324,4 +325,75 @@ test("no ghost tabs: a marker of an unknown tab on the page (pasted from elsewhe
   await again.select(first);
   await again.idle();
   assert.equal(fake.text(), "pasted page");
+});
+
+test("polling makes zero calls to Word before any tab switch, and skips getOoxml when a moved marker is still on the page", async () => {
+  const { fake, api, first } = await setup(["Alpha text"]);
+  assert.equal(api.needsPoll(), false, "no undoable tab switch yet");
+  const before = fake.state.syncs;
+  assert.equal(await api.poll({ deep: true }), null);
+  assert.equal(fake.state.syncs, before, "zero Word calls before any tab switch");
+
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  await api.select(first);
+  await api.idle();
+  assert.equal(api.needsPoll(), true, "now Undo could restore Tab 2");
+
+  // Simulate user typing a paragraph above the page marker so Start has no bookmark,
+  // but Whole still has _wta_<first>. peek({ deep: true }) must NOT call Body.getOoxml!
+  fake.state.content = para("Inserted above") + fake.state.content;
+  const calls = [];
+  fake.state.failOn = (name) => (calls.push(name), false);
+  assert.equal(await api.poll({ deep: true }), null);
+  fake.state.failOn = null;
+  assert.ok(!calls.includes("Body.getOoxml"), "must not serialize whole page when marker is still found: " + calls.join(", "));
+});
+
+test("reopening an unchanged document does not dirty settings (no surprise AutoSave on load)", async () => {
+  const { fake, api, first } = await setup(["Alpha text"]);
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  await new Promise((r) => setTimeout(r, 20));
+  const savesAfterSetup = fake.state.settingsSaves;
+  assert.ok(savesAfterSetup > 0);
+
+  // Reopen the same document with settings already saved.
+  const again = createWordBackend();
+  const snap = await again.load();
+  await again.idle();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(snap.activeId, "t2");
+  assert.equal(fake.state.settingsSaves, savesAfterSetup, "unchanged load must not call settings.saveAsync()");
+});
+
+test("bloated stored tabs with embedded fonts are automatically slimmed once on load", async () => {
+  const { fake, api, first } = await setup(["Alpha text"]);
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  // Inject a bloated stored copy under a fresh part id (like a document opened from disk
+  // that was saved by an older version before font stripping).
+  const [t1PartId, t1Xml] = [...fake.state.parts].find(([, x]) => x.includes(`xmlns="${STORE_NS}${first}"`));
+  const bloatedId = "{part-legacy-fonts}";
+  const bloatedPkg =
+    `&lt;pkg:part pkg:name=&quot;/word/fonts/font1.odttf&quot; pkg:contentType=&quot;application/vnd.openxmlformats-officedocument.obfuscatedFont&quot;&gt;&lt;pkg:binaryData&gt;${"A".repeat(4000)}&lt;/pkg:binaryData&gt;&lt;/pkg:part&gt;` +
+    `&lt;pkg:part pkg:name=&quot;/word/_rels/fontTable.xml.rels&quot;&gt;&lt;pkg:xmlData/&gt;&lt;/pkg:part&gt;`;
+  fake.state.parts.delete(t1PartId);
+  fake.state.parts.set(bloatedId, t1Xml.replace("&lt;/pkg:package&gt;", bloatedPkg + "&lt;/pkg:package&gt;"));
+
+  // Opening the document in a fresh panel prefetches and automatically slims the bloated part.
+  const again = createWordBackend();
+  await again.load();
+  await again.idle();
+  const [newPartId, newXml] = [...fake.state.parts].find(([, x]) => x.includes(`xmlns="${STORE_NS}${first}"`));
+  assert.notEqual(newPartId, bloatedId, "bloated part was replaced with a slimmed copy");
+  assert.doesNotMatch(newXml, /odttf|fontTable\.xml\.rels/, "embedded font binaries removed");
+  assert.match(stored(fake, first), /Alpha text/, "tab content preserved");
+
+  // Reopening again: already slim, so no rewrite happens.
+  const third = createWordBackend();
+  await third.load();
+  await third.idle();
+  const [thirdPartId] = [...fake.state.parts].find(([, x]) => x.includes(`xmlns="${STORE_NS}${first}"`));
+  assert.equal(thirdPartId, newPartId, "already-slim part is not rewritten again");
 });
