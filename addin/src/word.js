@@ -970,27 +970,34 @@ export async function tabAtSelection(context) {
 /**
  * A quick look at the page while one tab shows (after the user typed or clicked):
  * { marks: page bookmarks, wrapped: tab ids in markers on the page, text: fingerprint or null }.
- * It runs while the user types, so it asks Word for little: the bookmarks at the
- * start of the page (where the marker is). Only without a marker there does it
- * read the whole page (for every bookmark and a fingerprint of its text).
+ * It runs while the user reads, scrolls and types, so it asks Word for as little as
+ * it can: the bookmarks at the start of the page (where the marker is) and the
+ * first content control. More only when those look unusual: every bookmark, and,
+ * with `deep` (after the user did something), the whole page for a fingerprint
+ * of its text (reading a long page takes Word a while).
  */
-export async function peek(context) {
+export async function peek(context, { deep = false } = {}) {
   const body = context.document.body;
   let marks = body.getRange("Start").getBookmarks(true, true);
-  const ccs = body.contentControls;
-  ccs.load("items/tag");
+  const firstCc = body.contentControls.getFirstOrNullObject();
+  firstCc.load("tag");
   await context.sync();
   const ours = (names) => names.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX));
+  // Tab markers on the page (every tab back on the page after Undo): they come first.
+  let wrapped = [];
+  const firstTag = firstCc.isNullObject ? "" : firstCc.tag || "";
+  if (firstTag.startsWith(TAB_PREFIX) || firstTag.startsWith(DIV_PREFIX)) {
+    const ccs = body.contentControls;
+    ccs.load("items/tag");
+    await context.sync();
+    wrapped = ccs.items.map((c) => c.tag || "").filter((t) => t.startsWith(TAB_PREFIX)).map((t) => t.slice(TAB_PREFIX.length));
+  }
   let text = null;
   if (!ours(marks.value).length) {
     marks = body.getRange("Whole").getBookmarks(true, true);
-    const raw = body.getOoxml();
+    const raw = deep ? body.getOoxml() : null;
     await context.sync();
-    text = textSignature(raw.value);
+    if (raw) text = textSignature(raw.value);
   }
-  return {
-    text,
-    marks: ours(marks.value),
-    wrapped: ccs.items.map((c) => c.tag || "").filter((t) => t.startsWith(TAB_PREFIX)).map((t) => t.slice(TAB_PREFIX.length)),
-  };
+  return { text, marks: ours(marks.value), wrapped };
 }

@@ -241,7 +241,8 @@ test("Undo that brings another tab's page back without its marker is still recog
   await api.idle();
   // Undo put Tab 2's page back, but not its marker; Word split the text differently.
   fake.state.content = `<w:p><w:r><w:t>beta</w:t></w:r><w:r><w:t xml:space="preserve"> words</w:t></w:r></w:p>`;
-  const snap = await api.poll();
+  assert.equal(await api.poll(), null, "the look every few seconds doesn't read the whole page");
+  const snap = await api.poll({ deep: true }); // after the user did something
   assert.equal(snap?.activeId, "t2", "the page is Tab 2 again");
   await api.idle();
   await api.select(first);

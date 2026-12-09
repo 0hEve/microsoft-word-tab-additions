@@ -127,9 +127,21 @@ export function createWordBackend() {
     setting("Office.AutoShowTaskpaneWithDocument", true);
     return saveSettings();
   }
-  // Settings are saved after the change (nobody waits for them).
+  // Settings are saved a moment after the last change: each save marks the file as
+  // changed, which starts AutoSave (an upload, for a file in the cloud). Nobody waits for it.
+  let persistTimer = null;
   const persist = () => {
-    if (!later.includes(persistNow)) later.push(persistNow);
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistNow();
+    }, 3000);
+  };
+  const persistSoon = () => {
+    if (persistTimer === null) return;
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    persistNow();
   };
 
   const marked = (marks, id) => marks.some((n) => n.toLowerCase() === W.markerName(id).toLowerCase());
@@ -240,10 +252,21 @@ export function createWordBackend() {
     // Word reports the add-in's own cursor moves as selection changes; don't look again for those.
     quietUntil = performance.now() + 300;
   }
-  const exclusive = (fn) => {
-    const r = chain.then(() => {
+  // A call into Word that takes very long (Word for Mac sometimes answers minutes
+  // late, e.g. while a dialog is open) holds up every change after it: say so in the log.
+  let op = "";
+  const exclusive = (name, fn) => {
+    const r = chain.then(async () => {
       quietUntil = Infinity;
-      return fn();
+      op = name;
+      const t0 = Date.now();
+      const slow = setTimeout(() => devlog("slow: " + name + " is still waiting for Word after 10 s"), 10000);
+      try {
+        return await fn();
+      } finally {
+        clearTimeout(slow);
+        if (Date.now() - t0 > 10000) devlog("slow: " + name + " took " + (Date.now() - t0) + " ms");
+      }
     });
     chain = r.catch(() => {}).then(drain);
     return r;
@@ -450,6 +473,7 @@ export function createWordBackend() {
       }),
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
+      persistSoon();
       if (!canHide) return null;
       await Word.run(async (c) => {
         const m = await model(c);
@@ -462,12 +486,13 @@ export function createWordBackend() {
      * A light look after the user typed or clicked (never moves the cursor).
      * Returns a snapshot if the tab list or the active tab changed, else null.
      */
-    async poll() {
+    /** `deep`: after the user did something (a look at the whole page if it has no marker). */
+    async poll({ deep = false } = {}) {
       let changed = false;
       try {
         await Word.run(async (c) => {
           if (view.mode !== "all" && canHide) {
-            const p = await W.peek(c);
+            const p = await W.peek(c, { deep });
             // Undo put every tab back on the page (it undid leaving "Show all tabs").
             const allBack = p.wrapped.length && tabs.every((t) => p.wrapped.includes(t.id));
             // Undo (or Redo) brought another tab's page back.
@@ -559,7 +584,7 @@ export function createWordBackend() {
   };
   for (const k of ["load", "select", "add", "rename", "duplicate", "remove", "move", "setMode", "revealAll", "poll", "exportAs"]) {
     const f = api[k];
-    api[k] = (...args) => exclusive(() => f(...args));
+    api[k] = (...args) => exclusive(k, () => f(...args));
   }
   return api;
 }

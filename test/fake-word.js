@@ -84,6 +84,18 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
       });
       const body = {
         contentControls: {
+          getFirstOrNullObject() {
+            const c = { isNullObject: true, tag: "" };
+            c.load = () => {
+              act("ContentControl.load", () => {
+                const first = findSdts(state.content)[0];
+                c.isNullObject = !first;
+                c.tag = first ? first.tag : "";
+              });
+              return c;
+            };
+            return c;
+          },
           load() {
             const c = this;
             act("ContentControlCollection.load", () => {
