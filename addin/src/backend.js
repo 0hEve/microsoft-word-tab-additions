@@ -279,8 +279,11 @@ export function createWordBackend() {
   // A call into Word that takes very long (Word for Mac sometimes answers minutes
   // late, e.g. while a dialog is open) holds up every change after it: say so in the log.
   let op = "";
+  let queuedOps = 0;
   const exclusive = (name, fn) => {
+    queuedOps++;
     const r = chain.then(async () => {
+      queuedOps--;
       quietUntil = Infinity;
       op = name;
       const t0 = Date.now();
@@ -397,9 +400,14 @@ export function createWordBackend() {
       span("load", async () => {
         await span("word", () => Word.run((c) => sync(c, { onRead })));
         persist();
-        // Read the stored tabs now, so switching to them later is one round trip.
+        // Read stored tabs gently one at a time, yielding immediately if the user clicks a tab.
         const m = live;
-        if (W.canQuick(m)) later.push(() => span("prefetch", () => Word.run((c) => W.prefetchStored(c, m))));
+        if (W.canQuick(m))
+          later.push(() =>
+            span("prefetch", () =>
+              Word.run((c) => W.prefetchStored(c, m, { shouldStop: () => queuedOps > 0 || live !== m }))
+            )
+          );
         return snapshot();
       }),
     select: (id) =>

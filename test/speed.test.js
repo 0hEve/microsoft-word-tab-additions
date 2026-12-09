@@ -413,3 +413,15 @@ test("switching tabs pre-paginates in the same batch, skips settings.saveAsync()
   assert.equal(fake.state.settingsSaves, savesBefore, "switching tabs does not call settings.saveAsync()");
   assert.equal(api.needsSelectionPoll(), false, "no selection-change polling in single-tab mode");
 });
+
+test("huge tabs skip full repaginate so very large documents never freeze on switch", async () => {
+  const huge = Array.from({ length: 16000 }, (_, i) => `Huge paragraph ${i} with plenty of text to cross the repaginate cap cleanly.`);
+  const { fake, api, first } = await setup(huge);
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  const repagsBefore = fake.state.repaginates;
+  await api.select(first);
+  await api.idle();
+  assert.equal(fake.state.repaginates, repagsBefore, "huge tab (>1.2 MB) skips full repaginate()");
+  assert.match(fake.text(), /^Huge paragraph 0/);
+});

@@ -571,7 +571,7 @@ async function render(context, m, target, cursor, repaginate = false) {
   } else {
     const bodyContent = content.get(target) || EMPTY;
     body.insertOoxml(forBody(bodyContent), "Replace");
-    if (repaginate && bodyContent !== EMPTY && typeof context.document.repaginate === "function") context.document.repaginate();
+    if (repaginate && shouldRepaginate(bodyContent) && typeof context.document.repaginate === "function") context.document.repaginate();
     if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
@@ -743,9 +743,9 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
       // (checked in Word), so an empty tab needs no insert.
       if (content !== EMPTY) {
         body.insertOoxml(forBody(content), "Replace");
-        // Lay out every page while the tab's loading indicator is still showing,
-        // instead of letting Word paginate lazily page by page as the user scrolls.
-        if (repaginate && typeof doc.repaginate === "function") doc.repaginate();
+        // Lay out pages while the tab's loading indicator is still showing (for
+        // normal-sized tabs; huge tabs skip full repagination so they never hang).
+        if (repaginate && shouldRepaginate(content) && typeof doc.repaginate === "function") doc.repaginate();
       }
     }
     body.getRange("Start").insertBookmark(markerName(target));
@@ -818,6 +818,12 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
 const LONG = 200000;
 const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
 
+// Pre-paginating a tab up to ~120 pages takes <=300 ms and prevents lazy page-by-page
+// layout stutters while scrolling; larger tabs skip full repagination so multi-thousand-page
+// documents never freeze on switch.
+const REPAGINATE_MAX = 1200000;
+const shouldRepaginate = (stored) => !!stored && stored !== EMPTY && stored.length <= REPAGINATE_MAX;
+
 // The page as the quick batch found it (its content and its markers).
 async function putPageBack(context, reads, target, replaced) {
   const body = context.document.body;
@@ -846,15 +852,22 @@ export async function saveModel(context, m) {
 
 /**
  * Reads the stored copies not known yet, so tabs can go onto the page in one round trip.
- * Also shrinks older stored copies that still carry duplicated embedded fonts, once.
+ * Reads one tab at a time (yielding briefly between tabs and stopping immediately if
+ * `shouldStop()` returns true, e.g. the user clicked a tab), so opening the panel never
+ * stalls scrolling or delays a click. Also shrinks older stored copies that still carry
+ * duplicated embedded fonts, once.
  */
-export async function prefetchStored(context, m) {
-  const reads = [];
-  for (const [id, pid] of m.store) if (!storedCache.has(pid)) reads.push([id, pid, context.document.customXmlParts.getItem(pid).getXml()]);
-  if (!reads.length) return;
-  await context.sync();
+export async function prefetchStored(context, m, { shouldStop = () => false, yieldMs = 40 } = {}) {
+  const todo = [];
+  for (const [id, pid] of m.store) if (!storedCache.has(pid)) todo.push([id, pid]);
+  if (!todo.length) return;
   let slimmed = 0;
-  for (const [id, pid, r] of reads) {
+  for (let i = 0; i < todo.length; i++) {
+    if (shouldStop()) break;
+    const [id, pid] = todo[i];
+    if (storedCache.has(pid)) continue;
+    const r = context.document.customXmlParts.getItem(pid).getXml();
+    await context.sync();
     const raw = r.value;
     const stored = parseStore(raw).stored;
     storedCache.set(pid, stored);
@@ -864,6 +877,9 @@ export async function prefetchStored(context, m) {
         m.pending.set(id, stored);
         slimmed++;
       }
+    }
+    if (i + 1 < todo.length && yieldMs > 0 && !shouldStop()) {
+      await new Promise((res) => setTimeout(res, yieldMs));
     }
   }
   if (slimmed) {
