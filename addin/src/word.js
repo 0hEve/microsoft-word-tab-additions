@@ -224,7 +224,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     // Page markers (bookmarks) on the page, and the page's text fingerprint (to recognise a page put back by Undo).
     marks: pageMarkers,
     pageText,
-    rawLong: false, // true when body.getOoxml() itself is large (e.g. embedded fonts in the document)
+    rawLong: false, // the page's XML is long whatever the tab (the document embeds its fonts)
   };
 
   // Copies of a tab on the page (e.g. copy/paste in Word) get their own id.
@@ -471,14 +471,14 @@ function queueStore(context, m, contents /* Map id -> stored */) {
  * Puts the right tab(s) on the page: one tab (mode "single") or every tab (mode
  * "all"). With `cursor`, the cursor goes to the start of the active tab.
  */
-export async function applyView(context, m, view, { cursor = false, repaginate = false, cleanProof = repaginate } = {}) {
+export async function applyView(context, m, view, { cursor = false, desktop = false } = {}) {
   const target = view.mode === "all" ? "all" : view.activeId;
   const onPage = new Set(m.s.tabs.map((t) => t.id));
   // One tab: the cursor goes along with the change; with every tab it needs its own step.
   const here = cursor && target !== "all";
   let swap = null;
   if (target === "all" ? m.layout !== "all" || m.relayout || !m.order.every((e) => onPage.has(e.id)) : m.layout !== "single" || m.pageId !== target) {
-    swap = await render(context, m, target, here, { repaginate, cleanProof });
+    swap = await render(context, m, target, here, desktop);
   } else {
     // The right tab(s) are on the page already: only stored copies and the list to write.
     if (target === "all") await ensureDividers(context, m, m.order.length > 1);
@@ -501,7 +501,7 @@ export async function applyView(context, m, view, { cursor = false, repaginate =
 }
 
 /** Rebuilds the page: reads what is on it, stores it, and puts `target` ("all" or a tab id) there. */
-async function render(context, m, target, cursor, { repaginate = false, cleanProof = false } = {}) {
+async function render(context, m, target, cursor, desktop = false) {
   const body = context.document.body;
   const parts = context.document.customXmlParts;
   // 1. Read: the page (it is stored again, it may have changed) and the stored tabs needed.
@@ -565,15 +565,14 @@ async function render(context, m, target, cursor, { repaginate = false, cleanPro
       // tab goes into a new paragraph right after the one before it.
       else context.document.contentControls.getByTag(TAB_PREFIX + m.order[i - 1].id).getFirst().insertParagraph("", "After").insertOoxml(x, "Replace");
     });
-    if (cleanProof) markProofClean(context.document);
+    if (desktop) settle(context.document, null);
     m.layout = "all";
     m.relayout = false;
     m.pageId = null;
   } else {
-    const bodyContent = content.get(target) || EMPTY;
-    body.insertOoxml(forBody(bodyContent), "Replace");
-    if (cleanProof) markProofClean(context.document);
-    if (repaginate && shouldRepaginate(bodyContent) && typeof context.document.repaginate === "function") context.document.repaginate();
+    const stored = content.get(target) || EMPTY;
+    body.insertOoxml(forBody(stored), "Replace");
+    if (desktop) settle(context.document, stored);
     if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
@@ -723,7 +722,7 @@ export function pageMatches(m, r) {
  * `leaving`: the last known content of the tab on the page (its size decides
  * whether the page is read and changed in one batch or two).
  */
-export async function quickSwitch(context, m, target, content, { cursor = false, repaginate = false, cleanProof = repaginate, check = () => true, leaving = cachedStored(m, m.pageId) } = {}) {
+export async function quickSwitch(context, m, target, content, { cursor = false, desktop = false, check = () => true, leaving = cachedStored(m, m.pageId) } = {}) {
   const doc = context.document;
   const body = doc.body;
   // Reads first: they see the page as it was. Everything about the page (its
@@ -745,10 +744,7 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
       // (checked in Word), so an empty tab needs no insert.
       if (content !== EMPTY) {
         body.insertOoxml(forBody(content), "Replace");
-        if (cleanProof) markProofClean(doc);
-        // Lay out pages while the tab's loading indicator is still showing (for
-        // normal-sized tabs; huge tabs skip full repagination so they never hang).
-        if (repaginate && shouldRepaginate(content) && typeof doc.repaginate === "function") doc.repaginate();
+        if (desktop) settle(doc, content);
       }
     }
     body.getRange("Start").insertBookmark(markerName(target));
@@ -756,7 +752,8 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
   };
   // Reading a long page and inserting another in the same batch takes Word about
   // twice as long as the two batches apart (measured: 1000 ms vs 450 ms for 120
-  // pages), so with a long page (or embedded fonts) on either side the page is read first, then changed.
+  // pages), so with a long page on either side (embedded fonts make every page
+  // long to read) the page is read first, then changed.
   const split = content !== null && content !== EMPTY && (m.rawLong || isLong(leaving) || isLong(content));
   if (!split) writePage();
   let failed = null;
@@ -821,18 +818,19 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
 const LONG = 200000;
 const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
 
-// Pre-paginating a tab up to ~120 pages takes <=300 ms and prevents lazy page-by-page
-// layout stutters while scrolling; larger tabs skip full repagination so multi-thousand-page
-// documents never freeze on switch.
-const REPAGINATE_MAX = 1200000;
-const shouldRepaginate = (stored) => !!stored && stored !== EMPTY && stored.length <= REPAGINATE_MAX;
-
-// WordApiDesktop 1.4: mark spelling & grammar already checked right after inserting
-// an existing tab's OOXML so Word doesn't block the main thread re-checking the whole
-// tab while the user scrolls or types. Any subsequent edit still proofs as normal.
-function markProofClean(doc) {
+// Right after a tab goes onto the page (same batch, while its loading spinner
+// shows), so that scrolling it doesn't stutter (WordApiDesktop 1.4):
+// - Word treats inserted text as new and proofreads all of it on its main thread
+//   (measured: 87% of it busy for seconds on a 19-page tab). The tab was proofread
+//   before, so it is marked as checked; what you type after is checked as usual.
+// - Word lays out pages only as you scroll to them, a stall at each one. A tab of
+//   up to about 120 pages is laid out at once (30-300 ms); a longer one isn't, so
+//   a huge tab never holds up the switch.
+const LAYOUT_MAX = 1200000;
+function settle(doc, stored) {
   doc.isSpellingChecked = true;
   doc.isGrammarChecked = true;
+  if (stored && stored.length <= LAYOUT_MAX) doc.repaginate();
 }
 
 // The page as the quick batch found it (its content and its markers).
@@ -863,38 +861,24 @@ export async function saveModel(context, m) {
 
 /**
  * Reads the stored copies not known yet, so tabs can go onto the page in one round trip.
- * Reads one tab at a time (yielding briefly between tabs and stopping immediately if
- * `shouldStop()` returns true, e.g. the user clicked a tab), so opening the panel never
- * stalls scrolling or delays a click. Also shrinks older stored copies that still carry
- * duplicated embedded fonts, once.
+ * Copies made before embedded fonts were left out (8-10 MB each, in a document that
+ * embeds its fonts) are stored again without them, once.
  */
-export async function prefetchStored(context, m, { shouldStop = () => false, yieldMs = 40 } = {}) {
-  const todo = [];
-  for (const [id, pid] of m.store) if (!storedCache.has(pid)) todo.push([id, pid]);
-  if (!todo.length) return;
-  let slimmed = 0;
-  for (let i = 0; i < todo.length; i++) {
-    if (shouldStop()) break;
-    const [id, pid] = todo[i];
-    if (storedCache.has(pid)) continue;
-    const r = context.document.customXmlParts.getItem(pid).getXml();
-    await context.sync();
-    const raw = r.value;
-    const stored = parseStore(raw).stored;
+export async function prefetchStored(context, m) {
+  const reads = [];
+  for (const [id, pid] of m.store) if (!storedCache.has(pid)) reads.push([id, pid, context.document.customXmlParts.getItem(pid).getXml()]);
+  if (!reads.length) return;
+  await context.sync();
+  for (const [id, pid, r] of reads) {
+    const stored = parseStore(r.value).stored;
     storedCache.set(pid, stored);
-    if (hasEmbeddedFonts(raw)) {
-      m.rawLong = true;
-      if (!m.pending.has(id)) {
-        m.pending.set(id, stored);
-        slimmed++;
-      }
-    }
-    if (i + 1 < todo.length && yieldMs > 0 && !shouldStop()) {
-      await new Promise((res) => setTimeout(res, yieldMs));
+    if (hasEmbeddedFonts(r.value)) {
+      m.rawLong = true; // this document's pages carry its fonts: long to read
+      if (!m.pending.has(id)) m.pending.set(id, stored);
     }
   }
-  if (slimmed) {
-    note("slim: shrunk " + slimmed + " stored tab(s) (removed duplicated embedded fonts)");
+  if (m.pending.size) {
+    note("slim: stored " + m.pending.size + " tab(s) again without embedded fonts");
     await saveModel(context, m);
   }
 }
@@ -990,17 +974,6 @@ export async function goToTab(context, m, id) {
     context.document.body.getRange("Start").select();
     await context.sync();
     return;
-  }
-  // The tab's marker is known from the last look at the page: one round trip.
-  const t = m.s.tabs.find((x) => x.id === id);
-  if (t) {
-    try {
-      t.cc.getRange("Start").select();
-      await context.sync();
-      return;
-    } catch (e) {
-      /* the marker changed since: look it up */
-    }
   }
   const cc = context.document.contentControls.getByTag(TAB_PREFIX + id).getFirstOrNullObject();
   cc.load("isNullObject");

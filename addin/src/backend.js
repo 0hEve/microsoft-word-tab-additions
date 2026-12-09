@@ -94,7 +94,9 @@ export function createWordBackend() {
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
-  const canDesktop14 = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
+  // Word for Mac/Windows (WordApiDesktop 1.4): after a tab goes onto the page, it can
+  // be laid out at once and marked as already proofread (see W.quickSwitch).
+  const desktop = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
   const isMac = Office.context.platform === Office.PlatformType.Mac;
   const view = {
     mode: canHide ? setting(SETTINGS_MODE) || "single" : "all",
@@ -106,9 +108,9 @@ export function createWordBackend() {
   // (and deleted), to tell which tab the page is.
   let deleted = []; // { id, name, index }
   let swaps = []; // { from, fromText, to, toText }: one tab's page replaced by another's (text fingerprints)
-  // True once this session has changed which tab(s) sit on the page (so Undo
-  // could bring another tab back). Before that, background polling does nothing.
-  let canUndoSwitch = false;
+  // Has this session changed which tab is on the page? Before that, Undo can't
+  // bring another tab back, so there is nothing for a background look to find.
+  let switched = false;
 
   // The model after the last change, so the next change needs no fresh look at
   // the document (W.canQuick, W.quickSwitch). Dropped whenever something may
@@ -122,46 +124,22 @@ export function createWordBackend() {
   const later = [];
   let onLaterError = null;
 
-  // Remember what is already saved in document settings so opening an unchanged
-  // document or merely switching tabs (activeId is already written to the index
-  // custom XML part in the same batch as the page) does not call settings.saveAsync(),
-  // which pauses Word's main thread (~100 ms) and triggers an extra AutoSave upload.
-  const settingsKey = () => JSON.stringify([view.mode, tabs, true]);
-  let lastPersisted = JSON.stringify([
-    setting(SETTINGS_MODE) || null,
-    setting(SETTINGS_TABS) || null,
-    setting("Office.AutoShowTaskpaneWithDocument") === true,
-  ]);
-  let lastActivePersisted = setting(SETTINGS_ACTIVE) || null;
-  let persisting = null;
-  let persistAgain = false;
-  function persistNow(forceActive = false) {
-    const key = settingsKey();
-    if (key === lastPersisted && (!forceActive || view.activeId === lastActivePersisted)) return Promise.resolve();
-    lastPersisted = key;
-    lastActivePersisted = view.activeId;
+  // Settings are saved only when what they hold changed: each save pauses Word
+  // (~100 ms) and marks the file as changed, which starts AutoSave. Switching tabs
+  // needs none (the tab list part says which tab is on the page).
+  let savedSettings = JSON.stringify([setting(SETTINGS_MODE) || null, setting(SETTINGS_TABS) || null]);
+  function persist(always = false) {
+    const now = JSON.stringify([view.mode, tabs]);
+    if (now === savedSettings && !always) return;
+    savedSettings = now;
     setting(SETTINGS_ACTIVE, view.activeId);
     setting(SETTINGS_MODE, view.mode);
     // The tab list, so the panel can show it right away next time (see cached()).
     setting(SETTINGS_TABS, tabs);
     // Reopen this panel automatically next time the document opens.
     setting("Office.AutoShowTaskpaneWithDocument", true);
-    return saveSettings();
+    saveSettings();
   }
-  const persist = (forceActive = false) => {
-    if (settingsKey() === lastPersisted && (!forceActive || view.activeId === lastActivePersisted)) return;
-    if (persisting) {
-      persistAgain = true;
-      return;
-    }
-    persisting = persistNow(forceActive).finally(() => {
-      persisting = null;
-      if (persistAgain) {
-        persistAgain = false;
-        persist();
-      }
-    });
-  };
 
   const marked = (marks, id) => marks.some((n) => n.toLowerCase() === W.markerName(id).toLowerCase());
   // Undo brought back the page of a deleted tab: it is a tab again.
@@ -212,10 +190,9 @@ export function createWordBackend() {
     });
   const apply = (c, m, opts) =>
     span("applyView", async () => {
-      const beforeLayout = m.layout;
-      const beforePage = m.pageId;
-      const swap = await W.applyView(c, m, view, { repaginate: canDesktop14, cleanProof: canDesktop14, ...opts });
-      if (swap || m.layout !== beforeLayout || m.pageId !== beforePage) canUndoSwitch = true;
+      const before = m.layout + m.pageId;
+      const swap = await W.applyView(c, m, view, { desktop, ...opts });
+      if (m.layout + m.pageId !== before) switched = true;
       if (swap) swaps = [...swaps.slice(-19), swap];
     });
   const remember = (m) => {
@@ -227,12 +204,12 @@ export function createWordBackend() {
     for (const id of [...unsaved.keys()]) if (!m.pending.has(id)) unsaved.delete(id);
     live = m;
   };
-  // Writes what the model still has to write, after the change (skips Word.run altogether when nothing is pending).
+  // Writes what the model still has to write, after the change (if anything).
   const save = (m) => {
     if (!W.needsSave(m)) return;
     later.push(() =>
       span("save", async () => {
-        if (live !== m || !W.needsSave(m)) return; // a later look at the document replaced it (and wrote it)
+        if (live !== m) return; // a later look at the document replaced it (and wrote it)
         try {
           await Word.run((c) => W.saveModel(c, m));
           settled(m);
@@ -276,24 +253,10 @@ export function createWordBackend() {
     // Word reports the add-in's own cursor moves as selection changes; don't look again for those.
     quietUntil = performance.now() + 300;
   }
-  // A call into Word that takes very long (Word for Mac sometimes answers minutes
-  // late, e.g. while a dialog is open) holds up every change after it: say so in the log.
-  let op = "";
-  let queuedOps = 0;
-  const exclusive = (name, fn) => {
-    queuedOps++;
-    const r = chain.then(async () => {
-      queuedOps--;
+  const exclusive = (fn) => {
+    const r = chain.then(() => {
       quietUntil = Infinity;
-      op = name;
-      const t0 = Date.now();
-      const slow = setTimeout(() => devlog("slow: " + name + " is still waiting for Word after 10 s"), 10000);
-      try {
-        return await fn();
-      } finally {
-        clearTimeout(slow);
-        if (Date.now() - t0 > 10000) devlog("slow: " + name + " took " + (Date.now() - t0) + " ms");
-      }
+      return fn();
     });
     chain = r.catch(() => {}).then(drain);
     return r;
@@ -347,8 +310,7 @@ export function createWordBackend() {
           Word.run((c) =>
             W.quickSwitch(c, m, p.target, p.content, {
               cursor: true,
-              repaginate: canDesktop14,
-              cleanProof: canDesktop14,
+              desktop,
               leaving,
               check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
             })
@@ -364,7 +326,7 @@ export function createWordBackend() {
             unsaved.set(from, r.left);
           }
           swaps = [...swaps.slice(-19), { from, fromText: r.fromText, to: p.target, toText: r.toText }];
-          canUndoSwitch = true;
+          switched = true;
           view.activeId = p.target;
           remember(m);
           save(m);
@@ -382,10 +344,8 @@ export function createWordBackend() {
     canHide,
     newId: W.newId,
     _getFile: getFile,
-    /** Whether background polling has anything to look for when returning to the panel. */
-    needsPoll: () => view.mode === "all" || !canHide || canUndoSwitch,
-    /** Only follow cursor movement in Word while every tab sits on the page ("all" mode). */
-    needsSelectionPoll: () => view.mode === "all" || !canHide,
+    /** With every tab on the page, the panel follows the cursor (the tab you are in). */
+    followsCursor: () => view.mode === "all" || !canHide,
     /** Resolves when everything started so far is done, including the work left for after. */
     idle: () => chain,
     /** The tab list saved with the document last time, to draw before Word answers. */
@@ -401,14 +361,9 @@ export function createWordBackend() {
       span("load", async () => {
         await span("word", () => Word.run((c) => sync(c, { onRead })));
         persist();
-        // Read stored tabs gently one at a time, yielding immediately if the user clicks a tab.
+        // Read the stored tabs now, so switching to them later is one round trip.
         const m = live;
-        if (W.canQuick(m))
-          later.push(() =>
-            span("prefetch", () =>
-              Word.run((c) => W.prefetchStored(c, m, { shouldStop: () => queuedOps > 0 || live !== m }))
-            )
-          );
+        if (W.canQuick(m)) later.push(() => span("prefetch", () => Word.run((c) => W.prefetchStored(c, m))));
         return snapshot();
       }),
     select: (id) =>
@@ -512,11 +467,11 @@ export function createWordBackend() {
       }),
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
-      persist(true);
+      persist(true); // which tab you were in, for when the panel opens again
       if (!canHide) return null;
       await Word.run(async (c) => {
         const m = await model(c);
-        await W.applyView(c, m, { mode: "all" }, { cleanProof: canDesktop14 });
+        await W.applyView(c, m, { mode: "all" }, { desktop });
         settled(m);
       });
       return null;
@@ -527,7 +482,7 @@ export function createWordBackend() {
      */
     /** `deep`: after the user did something (a look at the whole page if it has no marker). */
     async poll({ deep = false } = {}) {
-      if (view.mode !== "all" && canHide && !canUndoSwitch) return null;
+      if (view.mode !== "all" && canHide && !switched) return null;
       let changed = false;
       try {
         await Word.run(async (c) => {
@@ -579,7 +534,7 @@ export function createWordBackend() {
       const show = (v) =>
         Word.run(async (c) => {
           const m = await model(c);
-          await W.applyView(c, m, v, { cleanProof: canDesktop14 });
+          await W.applyView(c, m, v, { desktop });
           settled(m);
         });
       try {
@@ -624,7 +579,7 @@ export function createWordBackend() {
   };
   for (const k of ["load", "select", "add", "rename", "duplicate", "remove", "move", "setMode", "revealAll", "poll", "exportAs"]) {
     const f = api[k];
-    api[k] = (...args) => exclusive(k, () => f(...args));
+    api[k] = (...args) => exclusive(() => f(...args));
   }
   return api;
 }

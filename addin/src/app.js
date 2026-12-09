@@ -441,24 +441,25 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     actions.move(d.id, to);
   });
 
-  // Follow cursor movement in "Show all tabs", and check for Undo when the pointer
-  // returns to the panel. In single-tab mode, never call into Word on selection
-  // changes or timers while you read, scroll, click, or type.
+  // A look at the page notices Undo bringing back another tab, and follows the
+  // cursor with every tab on the page. It is a call into Word, which competes with
+  // Word drawing the page, so while one tab shows the panel looks only when the
+  // pointer comes back to it, never while you read, scroll or type. (A change from
+  // the panel checks the page first anyway.)
   let pollTimer;
   let pollAt = 0;
   const poll = (deep) => {
     if (drag || state.renamingId || openMenu || document.hidden) return;
-    if (api.needsPoll && !api.needsPoll()) return;
     pollAt = Date.now();
     run(() => api.poll({ deep }), { quiet: true, silent: true, label: "poll" });
   };
   api.onSelectionChanged?.(() => {
-    if (api.needsSelectionPoll ? !api.needsSelectionPoll() : api.needsPoll && !api.needsPoll()) return;
+    if (!api.followsCursor?.()) return;
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => poll(true), 1000);
   });
   root.addEventListener("pointerenter", () => {
-    if (Date.now() - pollAt > 5000) poll(false);
+    if (Date.now() - pollAt > 5000) poll(true);
   });
 
   if (platform) document.documentElement.dataset.platform = platform;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph, stripEmbeddedFonts, hasEmbeddedFonts, sameStored, withCleanProofState } from "../addin/src/ooxml.js";
+import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph, stripEmbeddedFonts, hasEmbeddedFonts, sameStored } from "../addin/src/ooxml.js";
 import { findSdts } from "../addin/src/docx.js";
 
 // A real package from Word for Mac's body.getOoxml(): two paragraphs, a table,
@@ -136,7 +136,7 @@ test("a text fingerprint ignores how Word splits runs, spaces and line breaks", 
   assert.equal(textSignature(doc(`<w:p><w:r><w:tab/></w:r></w:p>`)), textSignature(doc(`<w:p/>`)));
 });
 
-test("strips duplicated embedded font binaries and random fontKeys while keeping font declarations", () => {
+test("a stored tab leaves out the embedded fonts, keeps the font list and the text", () => {
   const withFonts =
     `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">\r\n` +
     `<pkg:part pkg:name="/word/document.xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>Keep me</w:t></w:r></w:p><w:sectPr/></w:body></w:document></pkg:xmlData></pkg:part>\r\n` +
@@ -154,25 +154,11 @@ test("strips duplicated embedded font binaries and random fontKeys while keeping
   assert.equal(stripEmbeddedFonts(sample), sample, "packages without embedded fonts are untouched");
 });
 
-test("sameStored ignores CRLF vs LF line-ending differences, renewed fontKeys, proofState, and zoom", () => {
-  const a = `<pkg:package>\r\n<w:p w14:paraId="1"><w:r><w:t>Hi</w:t></w:r></w:p>\r\n<w:zoom w:percent="100"/><w:proofState w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{AAAA}"/>\r\n</pkg:package>`;
-  const b = `<pkg:package>\n<w:p w14:paraId="2"><w:r><w:t>Hi</w:t></w:r></w:p>\n<w:zoom w:percent="137"/><w:proofState w:spelling="clean" w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{BBBB}"/>\n</pkg:package>`;
+test("an unchanged tab counts as unchanged, whatever Word renewed on the way", () => {
+  // Paragraph ids, session ids, font keys, zoom, proofing state, line endings.
+  const a = `<pkg:package>\r\n<w:p w14:paraId="039085EE" w14:textId="77777777" w:rsidR="00BD4B4D"><w:r><w:t>Hi</w:t></w:r></w:p>\r\n<w:rsids><w:rsidRoot w:val="00BD4B4D"/><w:rsid w:val="00BD4B4D"/></w:rsids><w:zoom w:percent="100"/><w:proofState w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{AAAA}"/>\r\n</pkg:package>`;
+  const b = `<pkg:package>\n<w:p w14:paraId="0BCF9F59" w14:textId="77777777" w:rsidR="004C459C"><w:r><w:t>Hi</w:t></w:r></w:p>\n<w:rsids><w:rsidRoot w:val="00BD4B4D"/><w:rsid w:val="00BD4B4D"/><w:rsid w:val="004C459C"/></w:rsids><w:zoom w:percent="137"/><w:proofState w:spelling="clean" w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{BBBB}"/>\n</pkg:package>`;
   assert.equal(sameStored(a, b), true);
-  assert.equal(sameStored(a, b.replace("Hi", "Bye")), false);
-});
-
-test("forBody and withCleanProofState mark settings.xml proofing clean to avoid post-switch proofing storms", () => {
-  const noProof = `<pkg:package><pkg:part pkg:name="/word/document.xml"><pkg:xmlData><w:document><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p><w:sectPr/></w:body></w:document></pkg:xmlData></pkg:part><pkg:part pkg:name="/word/settings.xml"><pkg:xmlData><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:zoom w:percent="137"/><w:defaultTabStop w:val="720"/></w:settings></pkg:xmlData></pkg:part></pkg:package>`;
-  const out = forBody(noProof);
-  assert.match(out, /<w:zoom w:percent="137"\/><w:proofState w:spelling="clean" w:grammar="clean"\/>/);
-
-  const partialProof = noProof.replace('<w:zoom w:percent="137"/>', '<w:proofState w:grammar="clean"/>');
-  assert.match(withCleanProofState(partialProof), /<w:proofState w:spelling="clean" w:grammar="clean"\/>/);
-  assert.equal((withCleanProofState(partialProof).match(/<w:proofState\b/g) || []).length, 1);
-
-  const noZoom = noProof.replace('<w:zoom w:percent="137"/>', "");
-  assert.match(withCleanProofState(noZoom), /<w:settings[^>]*><w:proofState w:spelling="clean" w:grammar="clean"\/>/);
-
-  // Real fixture from Word also gets marked clean without corrupting body XML.
-  assert.match(forBody(toStored(sample)), /<w:proofState w:spelling="clean" w:grammar="clean"\/>/);
+  assert.equal(sameStored(a, b.replace("Hi", "Bye")), false, "text changed");
+  assert.equal(sameStored(a, b.replace("<w:p ", '<w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p><w:p ')), false, "formatting changed");
 });

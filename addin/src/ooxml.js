@@ -96,24 +96,22 @@ export function textSignature(pkgXml) {
   return `${n}:${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
 }
 
-// Word gives paragraphs new ids (w14:paraId, w:rsid...), refreshes fontKey GUIDs,
-// updates zoom, and toggles proofState when content goes through it; they say nothing about the content.
+// What Word changes each time content goes through it without the content changing:
+// paragraph ids (w14:paraId, w:rsid...), font keys, zoom and the proofing state.
 const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>| w:fontKey="[^"]*"|<w:proofState\b[^>]*\/>|<w:zoom\b[^>]*\/>/g;
 
-/** Normalizes line endings so XML read through DOMParser (\n) matches body.getOoxml() (\r\n). */
+// Word hands out \r\n; a stored copy read back through DOMParser has \n.
 const normEol = (s) => (s.includes("\r") ? s.replace(/\r\n?/g, "\n") : s);
 
-/** True when a package (or XML-escaped stored tab) carries embedded .odttf font binaries. */
+/** Does a package (or a stored tab, XML-escaped) carry embedded fonts? */
 export function hasEmbeddedFonts(xml) {
   return /\/word\/fonts\/|obfuscatedFont|(?:<|&lt;)w:embed(?:Regular|Bold|Italic|BoldItalic)\b/i.test(xml);
 }
 
 /**
- * Drops embedded font binaries from a body.getOoxml() package. When a document has
- * "Embed fonts in the file" enabled, Word duplicates all embedded .odttf fonts
- * (often 8-10 MB) into every body.getOoxml() call with fresh random fontKey GUIDs.
- * The host document already holds those fonts, so stored tabs only need the font
- * declarations in fontTable.xml, not the duplicated binaries or random fontKeys.
+ * Drops embedded fonts from a package. A document that embeds its fonts (Google
+ * Docs exports do) puts all of them, often 8-10 MB, into every getOoxml(); the
+ * document itself already has them, so a stored tab keeps only fontTable.xml.
  */
 export function stripEmbeddedFonts(pkgXml) {
   if (!hasEmbeddedFonts(pkgXml)) return pkgXml;
@@ -166,38 +164,18 @@ export function dropLastEmptyParagraph(content) {
   return m ? content.slice(0, m.index) : content;
 }
 
-/** A tab's content as stored: a package with plain body content, no duplicated embedded fonts. */
+/** A tab's content as stored: a package with plain body content and no embedded fonts. */
 export function toStored(pkgXml) {
   const b = splitBody(normEol(stripEmbeddedFonts(pkgXml)));
   b.content = stripMarkers(unwrapOurs(b.content));
   return joinBody(b);
 }
 
-/**
- * Marks /word/settings.xml's proofing state clean in an OOXML package so
- * body.insertOoxml() does not trigger Word to synchronously re-run Grammar::CheckText
- * and SpellerCheck on every word of the tab on the main thread (which stalls
- * scrolling and typing for several seconds on long tabs). Newly typed edits still
- * dirty their paragraph and are spell/grammar-checked normally.
- */
-export function withCleanProofState(pkgXml) {
-  if (/<w:proofState\b[^>]*\/>/.test(pkgXml)) {
-    return pkgXml.replace(/<w:proofState\b[^>]*\/>/, '<w:proofState w:spelling="clean" w:grammar="clean"/>');
-  }
-  if (/<w:zoom\b[^>]*\/>/.test(pkgXml)) {
-    return pkgXml.replace(/<w:zoom\b[^>]*\/>/, '$&<w:proofState w:spelling="clean" w:grammar="clean"/>');
-  }
-  if (/<w:settings\b[^>]*[^/]>/.test(pkgXml)) {
-    return pkgXml.replace(/<w:settings\b[^>]*[^/]>/, '$&<w:proofState w:spelling="clean" w:grammar="clean"/>');
-  }
-  return pkgXml;
-}
-
 /** The package as it goes onto the page in place of the whole body. */
 export function forBody(stored) {
   const b = splitBody(stored);
   if (!/<w:p\b|<w:tbl\b/.test(b.content)) b.content = "<w:p/>";
-  return withCleanProofState(joinBody(b));
+  return joinBody(b);
 }
 
 export function dividerXml(id, name, first) {
@@ -228,7 +206,7 @@ export function wrapped(stored, id, name, divider /* null | { first } */) {
   b.content = (divider ? dividerXml(id, name, divider.first) : "") + tabSdtXml(id, name, content);
   b.sectPr = "";
   if (!b.head.includes(`xmlns:w15=`)) b.head = b.head.replace("<w:document ", `<w:document xmlns:w15="${NS_W15}" `);
-  return withCleanProofState(joinBody(b));
+  return joinBody(b);
 }
 
 /**

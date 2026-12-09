@@ -7,7 +7,6 @@
 //   add:    "+" clicked -> Word shows the new tab (the list shows it instantly)
 //   select: clicking a tab -> Word shows it (the list itself updates instantly)
 //   ...settledMs: until Word has also stored the tab that left (the next change waits for it)
-//   ...screenMs (--screen): until the page really changed on screen
 import * as perf from "./perf.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -110,12 +109,6 @@ export async function runBench(api, app) {
     // Let the selection-change check that follows loading finish first.
     await sleep(cfg.gapMs);
 
-    // --screen: the bench watches Word's window from now on, to see when a tab really shows.
-    if (cfg.screen) {
-      await fetch("api/bench/capture", { method: "POST" }).catch(() => {});
-      await sleep(1500);
-    }
-
     result.add = [];
     for (let i = 0; i < cfg.adds; i++) {
       const n = app.state.tabs.length;
@@ -128,7 +121,7 @@ export async function runBench(api, app) {
       const settledMs = perf.now() - t;
       const ok = app.state.tabs.length === n + 1;
       if (!ok) result.errors.push(`add #${i + 1}: tab count ${n} -> ${app.state.tabs.length}`);
-      result.add.push({ ms: round(ms), settledMs: round(settledMs), at: performance.timeOrigin + t, tabsBefore: n, ok, spans: spansSince(from) });
+      result.add.push({ ms: round(ms), settledMs: round(settledMs), tabsBefore: n, ok, spans: spansSince(from) });
       await sleep(cfg.gapMs);
     }
 
@@ -146,7 +139,7 @@ export async function runBench(api, app) {
       // The list switches before Word does; Word finished only if it was asked to.
       const ok = spans["select/word"] != null && app.state.activeId === target.id;
       if (!ok) result.errors.push(`select #${i + 1}: Word did not switch`);
-      result.select.push({ ms: round(ms), settledMs: round(settledMs), at: performance.timeOrigin + t, tabs: tabs.length, ok, spans });
+      result.select.push({ ms: round(ms), settledMs: round(settledMs), tabs: tabs.length, ok, spans });
       await sleep(cfg.gapMs);
     }
   } catch (e) {

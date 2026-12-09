@@ -120,10 +120,8 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
             if (where !== "Replace") throw Object.assign(new Error("fake: only Replace"), { code: "NotImplemented" });
             const c = splitBody(xml).content;
             state.content = /<w:p\b|<w:tbl\b/.test(c) ? c : "<w:p/>";
-            // Like real Word, inserting OOXML resets proofing state unless proofState is marked clean.
-            const clean = /<w:proofState\b[^>]*w:spelling="clean"[^>]*w:grammar="clean"/.test(xml);
-            state.spellingChecked = clean;
-            state.grammarChecked = clean;
+            // Like Word: inserted text is new to it, so it is not proofread yet.
+            state.spellingChecked = state.grammarChecked = false;
           }),
         insertParagraph: (text, where) =>
           act("Body.insertParagraph", () => (state.content = where === "Start" ? para(text) + state.content : state.content + para(text))),
@@ -164,17 +162,11 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
         customXmlParts: parts,
         deleteBookmark: (name) => act("Document.deleteBookmark", () => removeBookmark(name)),
         repaginate: () => act("Document.repaginate", () => state.repaginates++),
-        get isSpellingChecked() {
-          return state.spellingChecked;
-        },
         set isSpellingChecked(v) {
-          act("Document.isSpellingChecked", () => (state.spellingChecked = !!v));
-        },
-        get isGrammarChecked() {
-          return state.grammarChecked;
+          act("Document.isSpellingChecked", () => (state.spellingChecked = v));
         },
         set isGrammarChecked(v) {
-          act("Document.isGrammarChecked", () => (state.grammarChecked = !!v));
+          act("Document.isGrammarChecked", () => (state.grammarChecked = v));
         },
       };
     }
