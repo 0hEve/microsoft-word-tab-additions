@@ -94,7 +94,7 @@ export function createWordBackend() {
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
-  const canRepaginate = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
+  const canDesktop14 = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
   const isMac = Office.context.platform === Office.PlatformType.Mac;
   const view = {
     mode: canHide ? setting(SETTINGS_MODE) || "single" : "all",
@@ -214,7 +214,7 @@ export function createWordBackend() {
     span("applyView", async () => {
       const beforeLayout = m.layout;
       const beforePage = m.pageId;
-      const swap = await W.applyView(c, m, view, { repaginate: canRepaginate, ...opts });
+      const swap = await W.applyView(c, m, view, { repaginate: canDesktop14, cleanProof: canDesktop14, ...opts });
       if (swap || m.layout !== beforeLayout || m.pageId !== beforePage) canUndoSwitch = true;
       if (swap) swaps = [...swaps.slice(-19), swap];
     });
@@ -347,7 +347,8 @@ export function createWordBackend() {
           Word.run((c) =>
             W.quickSwitch(c, m, p.target, p.content, {
               cursor: true,
-              repaginate: canRepaginate,
+              repaginate: canDesktop14,
+              cleanProof: canDesktop14,
               leaving,
               check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
             })
@@ -515,7 +516,7 @@ export function createWordBackend() {
       if (!canHide) return null;
       await Word.run(async (c) => {
         const m = await model(c);
-        await W.applyView(c, m, { mode: "all" });
+        await W.applyView(c, m, { mode: "all" }, { cleanProof: canDesktop14 });
         settled(m);
       });
       return null;
@@ -578,7 +579,7 @@ export function createWordBackend() {
       const show = (v) =>
         Word.run(async (c) => {
           const m = await model(c);
-          await W.applyView(c, m, v);
+          await W.applyView(c, m, v, { cleanProof: canDesktop14 });
           settled(m);
         });
       try {

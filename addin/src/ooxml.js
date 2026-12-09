@@ -96,9 +96,9 @@ export function textSignature(pkgXml) {
   return `${n}:${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
 }
 
-// Word gives paragraphs new ids (w14:paraId, w:rsid...) and the settings a new
-// session id each time content goes through it; they say nothing about the content.
-const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>| w:fontKey="[^"]*"/g;
+// Word gives paragraphs new ids (w14:paraId, w:rsid...), refreshes fontKey GUIDs,
+// updates zoom, and toggles proofState when content goes through it; they say nothing about the content.
+const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>| w:fontKey="[^"]*"|<w:proofState\b[^>]*\/>|<w:zoom\b[^>]*\/>/g;
 
 /** Normalizes line endings so XML read through DOMParser (\n) matches body.getOoxml() (\r\n). */
 const normEol = (s) => (s.includes("\r") ? s.replace(/\r\n?/g, "\n") : s);
@@ -173,11 +173,31 @@ export function toStored(pkgXml) {
   return joinBody(b);
 }
 
+/**
+ * Marks /word/settings.xml's proofing state clean in an OOXML package so
+ * body.insertOoxml() does not trigger Word to synchronously re-run Grammar::CheckText
+ * and SpellerCheck on every word of the tab on the main thread (which stalls
+ * scrolling and typing for several seconds on long tabs). Newly typed edits still
+ * dirty their paragraph and are spell/grammar-checked normally.
+ */
+export function withCleanProofState(pkgXml) {
+  if (/<w:proofState\b[^>]*\/>/.test(pkgXml)) {
+    return pkgXml.replace(/<w:proofState\b[^>]*\/>/, '<w:proofState w:spelling="clean" w:grammar="clean"/>');
+  }
+  if (/<w:zoom\b[^>]*\/>/.test(pkgXml)) {
+    return pkgXml.replace(/<w:zoom\b[^>]*\/>/, '$&<w:proofState w:spelling="clean" w:grammar="clean"/>');
+  }
+  if (/<w:settings\b[^>]*[^/]>/.test(pkgXml)) {
+    return pkgXml.replace(/<w:settings\b[^>]*[^/]>/, '$&<w:proofState w:spelling="clean" w:grammar="clean"/>');
+  }
+  return pkgXml;
+}
+
 /** The package as it goes onto the page in place of the whole body. */
 export function forBody(stored) {
   const b = splitBody(stored);
   if (!/<w:p\b|<w:tbl\b/.test(b.content)) b.content = "<w:p/>";
-  return joinBody(b);
+  return withCleanProofState(joinBody(b));
 }
 
 export function dividerXml(id, name, first) {
@@ -208,7 +228,7 @@ export function wrapped(stored, id, name, divider /* null | { first } */) {
   b.content = (divider ? dividerXml(id, name, divider.first) : "") + tabSdtXml(id, name, content);
   b.sectPr = "";
   if (!b.head.includes(`xmlns:w15=`)) b.head = b.head.replace("<w:document ", `<w:document xmlns:w15="${NS_W15}" `);
-  return joinBody(b);
+  return withCleanProofState(joinBody(b));
 }
 
 /**

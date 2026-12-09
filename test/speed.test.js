@@ -423,5 +423,17 @@ test("huge tabs skip full repaginate so very large documents never freeze on swi
   await api.select(first);
   await api.idle();
   assert.equal(fake.state.repaginates, repagsBefore, "huge tab (>1.2 MB) skips full repaginate()");
+  assert.equal(fake.state.spellingChecked, true, "proofing stays marked clean even on huge tabs");
+  assert.equal(fake.state.grammarChecked, true, "grammar stays marked clean even on huge tabs");
   assert.match(fake.text(), /^Huge paragraph 0/);
+});
+
+test("switching tabs marks spelling and grammar clean in the same batch so Word does not stall scrolling", async () => {
+  const { fake, api, first, counted } = await setup(["Alpha text"]);
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  const c = await counted(() => api.select(first));
+  assert.equal(c.blocking, 1, "marking proofing clean adds zero extra round trips");
+  assert.equal(fake.state.spellingChecked, true, "spelling marked clean right after insertOoxml");
+  assert.equal(fake.state.grammarChecked, true, "grammar marked clean right after insertOoxml");
 });
