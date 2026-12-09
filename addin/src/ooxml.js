@@ -68,6 +68,62 @@ export function stripMarkers(xml) {
 }
 
 /**
+ * A short fingerprint of the text in a package's body (spaces, line breaks and
+ * formatting ignored): the same text gives the same fingerprint. It recognises a
+ * page put back by Undo without asking Word for the page's text, which takes
+ * Word half a second and more on a long page.
+ */
+export function textSignature(pkgXml) {
+  let content;
+  try {
+    content = splitBody(pkgXml).content;
+  } catch (e) {
+    content = pkgXml;
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x2b992ddf;
+  let n = 0;
+  for (const m of content.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g)) {
+    const t = m[1];
+    for (let i = 0; i < t.length; i++) {
+      const c = t.charCodeAt(i);
+      if (c <= 32 || c === 160) continue;
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ c, 0x5bd1e995) ^ (h2 >>> 15);
+      n++;
+    }
+  }
+  return `${n}:${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}`;
+}
+
+// What Word changes each time content goes through it without the content changing:
+// paragraph ids (w14:paraId, w:rsid...), font keys, zoom and the proofing state.
+const VOLATILE = / w14:(?:paraId|textId)="[^"]*"| w:rsid\w*="[^"]*"|<w:rsid w:val="[^"]*"\/>|<w:rsidRoot [^>]*\/>| w:fontKey="[^"]*"|<w:proofState\b[^>]*\/>|<w:zoom\b[^>]*\/>/g;
+
+// Word hands out \r\n; a stored copy read back through DOMParser has \n.
+const normEol = (s) => (s.includes("\r") ? s.replace(/\r\n?/g, "\n") : s);
+
+/** Is this the same stored content, apart from the ids Word renews on every round trip? */
+export function sameStored(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  return normEol(a).replace(VOLATILE, "") === normEol(b).replace(VOLATILE, "");
+}
+
+/**
+ * What a page's package says about the add-in's marks on it, read from the XML
+ * (cheaper than asking Word): page marker names, and content control tags.
+ */
+export function pageMarks(pkgXml) {
+  const content = splitBody(pkgXml).content;
+  const markers = [];
+  for (const m of content.matchAll(/<w:bookmarkStart\b[^>]*?w:name="([^"]*)"/g)) {
+    if (m[1].toLowerCase().startsWith(MARKER_PREFIX)) markers.push(m[1]);
+  }
+  return { markers, tags: findSdts(content).map((x) => x.tag) };
+}
+
+/**
  * Removes the add-in's own content controls from body XML: a tab keeps its
  * content, a title page goes. (Tabs pasted into a tab, and stored copies made
  * by older versions, which kept the wrapper.)
@@ -92,7 +148,7 @@ export function dropLastEmptyParagraph(content) {
 
 /** A tab's content as stored: a package with plain body content. */
 export function toStored(pkgXml) {
-  const b = splitBody(pkgXml);
+  const b = splitBody(normEol(pkgXml));
   b.content = stripMarkers(unwrapOurs(b.content));
   return joinBody(b);
 }

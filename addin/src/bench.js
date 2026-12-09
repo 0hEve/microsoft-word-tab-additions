@@ -4,8 +4,9 @@
 //
 // Measures:
 //   load:   panel page start -> tab list shown (and the steps in between)
-//   add:    "+" clicked -> new tab shown in the list (the user's wait)
+//   add:    "+" clicked -> Word shows the new tab (the list shows it instantly)
 //   select: clicking a tab -> Word shows it (the list itself updates instantly)
+//   ...settledMs: until Word has also stored the tab that left (the next change waits for it)
 import * as perf from "./perf.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -115,9 +116,12 @@ export async function runBench(api, app) {
       const t = perf.now();
       await app.actions.add();
       const ms = perf.now() - t;
+      // Done for the user; then Word finishes storing (the next change waits for that).
+      await api.idle();
+      const settledMs = perf.now() - t;
       const ok = app.state.tabs.length === n + 1;
       if (!ok) result.errors.push(`add #${i + 1}: tab count ${n} -> ${app.state.tabs.length}`);
-      result.add.push({ ms: round(ms), tabsBefore: n, ok, spans: spansSince(from) });
+      result.add.push({ ms: round(ms), settledMs: round(settledMs), tabsBefore: n, ok, spans: spansSince(from) });
       await sleep(cfg.gapMs);
     }
 
@@ -129,11 +133,13 @@ export async function runBench(api, app) {
       const t = perf.now();
       await app.actions.select(target.id);
       const ms = perf.now() - t;
+      await api.idle();
+      const settledMs = perf.now() - t;
       const spans = spansSince(from);
-      // The list switches before Word does; Word finished only if the step after it ran.
-      const ok = spans["select/persist"] != null && app.state.activeId === target.id;
+      // The list switches before Word does; Word finished only if it was asked to.
+      const ok = spans["select/word"] != null && app.state.activeId === target.id;
       if (!ok) result.errors.push(`select #${i + 1}: Word did not switch`);
-      result.select.push({ ms: round(ms), tabs: tabs.length, ok, spans });
+      result.select.push({ ms: round(ms), settledMs: round(settledMs), tabs: tabs.length, ok, spans });
       await sleep(cfg.gapMs);
     }
   } catch (e) {

@@ -293,6 +293,9 @@ function summarize(runs) {
   const okSelects = (r) => r.select.filter((a) => a.ok);
   put("add.ms", runs.flatMap((r) => okAdds(r).map((a) => a.ms)));
   put("select.ms", runs.flatMap((r) => okSelects(r).map((a) => a.ms)));
+  // Until Word has stored everything as well (the next change waits for this).
+  put("add.settledMs", runs.flatMap((r) => okAdds(r).map((a) => a.settledMs ?? a.ms)));
+  put("select.settledMs", runs.flatMap((r) => okSelects(r).map((a) => a.settledMs ?? a.ms)));
   // Where the time goes.
   for (const k of ["htmlReceived", "domContentLoaded", "main-js", "office-ready"]) put("load.mark." + k, runs.map((r) => r.load.marks[k]));
   const keys = (pick) => [...new Set(runs.flatMap(pick))];

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph } from "../addin/src/ooxml.js";
+import { splitBody, joinBody, stripMarkers, unwrapOurs, toStored, forBody, wrapped, dropLastEmptyParagraph, sameStored } from "../addin/src/ooxml.js";
 import { findSdts } from "../addin/src/docx.js";
 
 // A real package from Word for Mac's body.getOoxml(): two paragraphs, a table,
@@ -115,4 +115,32 @@ test("a picture between tabs (no text) is kept with the tab before it", async ()
   const out = outsideText(doc(tab("a", p("a")) + pic + tab("b", p("b")) + "<w:p/>"), new Map([["a", doc(p("a") + "<w:p/>")], ["b", doc(p("b") + "<w:p/>")]]));
   assert.deepEqual([...out.keys()], ["a"]);
   assert.match(splitBody(out.get("a")).content, /a<\/w:t>[\s\S]*<w:drawing>/);
+});
+
+test("reads the page's markers and content control tags from its XML", async () => {
+  const { pageMarks } = await import("../addin/src/ooxml.js");
+  const r = pageMarks(sample);
+  assert.deepEqual(r.markers, ["_wta_abc"]);
+  assert.deepEqual(r.tags, []);
+  const xml = `<w:document><w:body><w:p><w:bookmarkStart w:id="1" w:name="_WTA_Up"/><w:bookmarkEnd w:id="1"/><w:bookmarkStart w:id="2" w:name="mine"/><w:bookmarkEnd w:id="2"/></w:p><w:sdt><w:sdtPr><w:tag w:val="wta:tab:x"/></w:sdtPr><w:sdtContent><w:p/></w:sdtContent></w:sdt><w:sectPr/></w:body></w:document>`;
+  assert.deepEqual(pageMarks(xml), { markers: ["_WTA_Up"], tags: ["wta:tab:x"] });
+});
+
+test("a text fingerprint ignores how Word splits runs, spaces and line breaks", async () => {
+  const { textSignature } = await import("../addin/src/ooxml.js");
+  const doc = (body) => `<w:document><w:body>${body}<w:sectPr/></w:body></w:document>`;
+  const a = textSignature(doc(`<w:p><w:r><w:t>Hello world</w:t></w:r></w:p><w:p/>`));
+  const b = textSignature(doc(`<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p>`));
+  assert.equal(a, b);
+  assert.notEqual(a, textSignature(doc(`<w:p><w:r><w:t>Hello word</w:t></w:r></w:p>`)));
+  assert.equal(textSignature(doc(`<w:p><w:r><w:tab/></w:r></w:p>`)), textSignature(doc(`<w:p/>`)));
+});
+
+test("an unchanged tab counts as unchanged, whatever Word renewed on the way", () => {
+  // Paragraph ids, session ids, font keys, zoom, proofing state, line endings.
+  const a = `<pkg:package>\r\n<w:p w14:paraId="039085EE" w14:textId="77777777" w:rsidR="00BD4B4D"><w:r><w:t>Hi</w:t></w:r></w:p>\r\n<w:rsids><w:rsidRoot w:val="00BD4B4D"/><w:rsid w:val="00BD4B4D"/></w:rsids><w:zoom w:percent="100"/><w:proofState w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{AAAA}"/>\r\n</pkg:package>`;
+  const b = `<pkg:package>\n<w:p w14:paraId="0BCF9F59" w14:textId="77777777" w:rsidR="004C459C"><w:r><w:t>Hi</w:t></w:r></w:p>\n<w:rsids><w:rsidRoot w:val="00BD4B4D"/><w:rsid w:val="00BD4B4D"/><w:rsid w:val="004C459C"/></w:rsids><w:zoom w:percent="137"/><w:proofState w:spelling="clean" w:grammar="clean"/><w:embedRegular r:id="rId1" w:fontKey="{BBBB}"/>\n</pkg:package>`;
+  assert.equal(sameStored(a, b), true);
+  assert.equal(sameStored(a, b.replace("Hi", "Bye")), false, "text changed");
+  assert.equal(sameStored(a, b.replace("<w:p ", '<w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p><w:p ')), false, "formatting changed");
 });

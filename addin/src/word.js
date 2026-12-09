@@ -21,12 +21,19 @@
 //   The tab list (order, names, and what is on the page) is a small custom XML
 //   part too (INDEX_NS).
 //
-// Safety rule: whatever leaves the page is stored first, in the same batch.
+// Safety rule: whatever leaves the page is kept. The careful way (render) stores
+// it in the same batch; the quick way (quickSwitch) reads it in the batch that
+// changes the page and stores it right after, before anything else happens.
 
 import { TAB_PREFIX, DIV_PREFIX } from "./docx.js";
-import { esc, toStored, forBody, wrapped, dividerXml, outsideText, MARKER_PREFIX } from "./ooxml.js";
+import { esc, toStored, forBody, wrapped, dividerXml, outsideText, pageMarks, textSignature, MARKER_PREFIX } from "./ooxml.js";
 
 export const newId = () => Math.random().toString(36).slice(2, 10);
+
+// Repairs and surprises go to the developer log (see backend.js), so a report of
+// "a tab came back" or "the wrong tab showed" can be traced.
+let note = () => {};
+export const setLog = (fn) => (note = fn);
 
 export const INDEX_NS = "urn:wordtabadditions:index:1";
 export const STORE_NS = "urn:wordtabadditions:tab:2:"; // + tab id
@@ -54,12 +61,18 @@ export const markerName = (id) => MARKER_PREFIX + String(id).replace(/[^A-Za-z0-
 
 // ---- the tab list and stored tabs (custom XML parts) ------------------------------------------
 
-export function indexXml(order, version = 0, shown = "") {
+// Deleted tabs the list remembers (newest first), so a stored copy of one that
+// turns up again (AutoSave merging an older version of the file, an interrupted
+// change) is dropped instead of coming back as a tab.
+const GONE_MAX = 100;
+
+export function indexXml(order, version = 0, shown = "", gone = []) {
   const t = order.map((e) => `<t id="${esc(e.id)}" name="${esc(e.name)}"/>`).join("");
-  return `<tabs xmlns="${INDEX_NS}" v="${version}" shown="${esc(shown)}">${t}</tabs>`;
+  const d = gone.slice(0, GONE_MAX).map((id) => `<d id="${esc(id)}"/>`).join("");
+  return `<tabs xmlns="${INDEX_NS}" v="${version}" shown="${esc(shown)}">${t}${d}</tabs>`;
 }
 
-/** { version, shown, list: [{ id, name, part? }] }. `part`: a stored copy of version 1.2; `shown` is missing there. */
+/** { version, shown, list: [{ id, name, part? }], gone: [id] }. `part`: a stored copy of version 1.2; `shown` is missing there. */
 export function parseIndex(xml) {
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const root = doc.documentElement;
@@ -71,6 +84,7 @@ export function parseIndex(xml) {
       name: t.getAttribute("name") || "Untitled tab",
       part: t.getAttribute("part") || undefined,
     })),
+    gone: Array.from(doc.getElementsByTagNameNS(INDEX_NS, "d")).map((d) => d.getAttribute("id")),
   };
 }
 
@@ -137,7 +151,8 @@ async function unhideAll(context, s) {
     cc.font.hidden = false;
     cc.getRange("Whole").font.hidden = false;
   }
-  await context.sync();
+  // No sync of its own: this goes to Word with the next batch, which comes right
+  // after (reads queued after it see the unhidden text).
 }
 
 function nextTabName(order) {
@@ -150,6 +165,13 @@ function nextTabName(order) {
 // The tab list only changes when the add-in writes it, so it is read once and
 // then remembered, as long as the same part is there.
 let indexCache = null;
+
+// The content of every stored copy the add-in has read or written, by part id.
+// Parts are only changed by the add-in (Undo leaves them alone), so a part id
+// always holds the same content. With it, a tab can go onto the page without
+// first asking Word for its stored copy.
+const storedCache = new Map();
+export const cachedStored = (m, id) => (m.pending.has(id) ? m.pending.get(id) : m.store.has(id) ? storedCache.get(m.store.get(id)) : undefined);
 
 /**
  * Reads and repairs the document. Returns the model:
@@ -172,9 +194,17 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     parts = context.document.customXmlParts;
     parts.load("items/id,items/namespaceUri");
     marks = body.getRange("Whole").getBookmarks(true, true);
-    body.load("text");
   }
   await context.sync();
+  // The page's text only matters when one tab shows without its marker (Undo may
+  // have put another tab's page back); then it is read, as a fingerprint.
+  let pageText = "";
+  const pageMarkers = marks ? marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)) : [];
+  if (useParts && !pageMarkers.length && !ccs.items.some((c) => (c.tag || "").startsWith(TAB_PREFIX))) {
+    const raw = body.getOoxml();
+    await context.sync();
+    pageText = textSignature(raw.value);
+  }
 
   const m = {
     useParts,
@@ -189,14 +219,17 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     indexId: null,
     version: 0,
     shown: null,
+    gone: [], // deleted tabs (see GONE_MAX)
     indexText: "",
-    // Page markers (bookmarks) on the page, and the page's text (to recognise a page put back by Undo).
-    marks: marks ? marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)) : [],
-    pageText: useParts ? body.text : "",
+    // Page markers (bookmarks) on the page, and the page's text fingerprint (to recognise a page put back by Undo).
+    marks: pageMarkers,
+    pageText,
+    rawLong: false, // the page's XML is long whatever the tab (e.g. the document embeds its fonts)
   };
 
   // Copies of a tab on the page (e.g. copy/paste in Word) get their own id.
   if (m.s.tabs.some((t) => t.dup)) {
+    note("repair: copies of a tab on the page get their own id");
     for (const t of m.s.tabs) if (t.dup) t.cc.tag = TAB_PREFIX + newId();
     await context.sync();
     m.s = await readTabs(context);
@@ -230,11 +263,13 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
       }
     }
     for (const p of idx) if (best && p !== best.part) p.delete();
+    if (idx.length > 1) note("repair: " + idx.length + " tab lists, the newest (v" + (best && best.version) + ") wins");
     if (best) {
       list = best.list.map((e) => ({ ...e }));
       m.indexId = best.indexId;
       m.version = best.version;
       m.shown = best.shown;
+      m.gone = (best.gone || []).slice();
     }
     // Two stored copies of one tab: the newer one wins.
     for (const [id, ps] of stores) {
@@ -243,6 +278,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
         const at = (p) => parseStore(reads.get(p).value).at;
         keep = ps.reduce((a, b) => (at(b) > at(a) ? b : a));
         for (const p of ps) if (p !== keep) m.dropParts.push(p.id);
+        note("repair: " + ps.length + " stored copies of tab " + id + ", the newest wins");
       }
       m.store.set(id, keep.id);
     }
@@ -258,7 +294,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
   }
 
   // A document from before custom XML parts (hidden text): make everything visible.
-  if (useParts && m.indexId === null && m.s.tabs.length) await unhideAll(context, m.s);
+  if (useParts && m.indexId === null && m.s.tabs.length) unhideAll(context, m.s);
 
   const order = [];
   const seen = new Set();
@@ -310,7 +346,9 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     const hasMark = (id) => marked.has(markerName(id).toLowerCase());
     let page = null;
     if (inList(m.shown) && hasMark(m.shown)) page = m.shown;
-    else page = list.find((e) => hasMark(e.id))?.id || (inList(m.shown) ? m.shown : null);
+    else page = list.find((e) => hasMark(e.id))?.id || null;
+    if (page && page !== m.shown) note("page: the marker says " + page + ", the list says " + m.shown);
+    if (!page && inList(m.shown)) page = m.shown;
     if (!page && list.length) page = inList(activeId) ? activeId : list[0].id;
     m.pageMarked = !!page && hasMark(page);
     for (const e of list) if (!seen.has(e.id)) add(e.id, e.name);
@@ -321,19 +359,40 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
     m.pageId = page;
   }
 
-  // Stored copies nobody points to (the list was lost, or a change was interrupted).
+  // Stored copies nobody points to. A deleted tab's copy goes (it came back from
+  // an older version of the file, or its deletion was interrupted); any other
+  // is a tab whose list was lost, so it becomes a tab again.
+  const gone = new Set(m.gone);
+  const orphans = [];
   for (const [id, partId] of m.store) {
     if (seen.has(id)) continue;
-    try {
-      const x = context.document.customXmlParts.getItem(partId).getXml();
-      await context.sync();
-      add(id, parseStore(x.value).name);
-    } catch (e) {
+    if (gone.has(id)) {
+      note("repair: dropped a stored copy of deleted tab " + id);
       m.dropParts.push(partId);
       m.store.delete(id);
+    } else orphans.push([id, partId, context.document.customXmlParts.getItem(partId).getXml()]);
+  }
+  if (orphans.length) {
+    try {
+      await context.sync();
+    } catch (e) {
+      /* read one by one below */
+    }
+    for (const [id, partId, x] of orphans) {
+      try {
+        add(id, parseStore(x.value).name);
+        note("repair: a stored copy nobody listed is tab " + id + " again");
+      } catch (e) {
+        m.dropParts.push(partId);
+        m.store.delete(id);
+      }
     }
   }
   for (const [id, x] of legacy) {
+    if (gone.has(id)) {
+      m.dropParts.push(x.partId);
+      continue;
+    }
     if (!seen.has(id)) add(id, x.name);
     // Converted: stored again in this version's format at the next change.
     if (!m.store.has(id) && !(m.layout === "all" && pageIds.has(id))) m.pending.set(id, x.stored);
@@ -341,7 +400,7 @@ export async function ensureModel(context, { useParts = true, activeId = null } 
   }
 
   m.order = order;
-  m.indexText = indexXml(list, 0, m.shown ?? "");
+  m.indexText = indexXml(list, 0, m.shown ?? "", m.gone);
   if (titlesFixed) await context.sync();
   return m;
 }
@@ -355,21 +414,21 @@ function shownNow(m) {
 
 // Queues writing the tab list (Word for Mac can't change a part in place, so it is replaced).
 // Returns a function to call after the next sync.
-function queueIndex(context, m) {
+function queueIndex(context, m, shown = shownNow(m)) {
   if (!m.useParts) return () => {};
-  const text = indexXml(m.order, 0, shownNow(m));
+  const text = indexXml(m.order, 0, shown, m.gone);
   if (text === m.indexText && m.indexId) return () => {};
   const version = m.version + 1;
   const parts = context.document.customXmlParts;
-  const added = parts.add(indexXml(m.order, version, shownNow(m)));
+  const added = parts.add(indexXml(m.order, version, shown, m.gone));
   added.load("id");
   if (m.indexId) parts.getItem(m.indexId).delete();
   return () => {
     m.indexId = added.id;
     m.version = version;
-    m.shown = shownNow(m);
+    m.shown = shown;
     m.indexText = text;
-    indexCache = { indexId: added.id, version, shown: m.shown, list: m.order.map((e) => ({ ...e })) };
+    indexCache = { indexId: added.id, version, shown, list: m.order.map((e) => ({ ...e })), gone: m.gone.slice() };
   };
 }
 
@@ -378,21 +437,32 @@ function queueStore(context, m, contents /* Map id -> stored */) {
   if (!m.useParts) return () => {};
   const parts = context.document.customXmlParts;
   const added = [];
+  const replaced = [];
   for (const [id, stored] of contents) {
     const e = m.order.find((x) => x.id === id);
     if (!e) continue;
     const p = parts.add(storeXml(id, e.name, stored));
     p.load("id");
-    added.push([id, p]);
+    added.push([id, p, stored]);
     // The old copy goes only after the new one is in (same batch, in order).
-    if (m.store.has(id)) parts.getItem(m.store.get(id)).delete();
+    if (m.store.has(id)) {
+      const oldPid = m.store.get(id);
+      parts.getItem(oldPid).delete();
+      replaced.push(oldPid);
+    }
   }
-  for (const pid of m.dropParts) parts.getItem(pid).delete();
+  for (const pid of m.dropParts) {
+    parts.getItem(pid).delete();
+    storedCache.delete(pid);
+  }
   m.dropParts = [];
   return () => {
-    for (const [id, p] of added) {
+    for (const pid of replaced) storedCache.delete(pid);
+    for (const [id, p, stored] of added) {
       m.store.set(id, p.id);
-      m.pending.delete(id);
+      storedCache.set(p.id, stored);
+      // Changed again since (a newer page went into pending): keep the newer one.
+      if (m.pending.get(id) === stored) m.pending.delete(id);
     }
   };
 }
@@ -401,14 +471,14 @@ function queueStore(context, m, contents /* Map id -> stored */) {
  * Puts the right tab(s) on the page: one tab (mode "single") or every tab (mode
  * "all"). With `cursor`, the cursor goes to the start of the active tab.
  */
-export async function applyView(context, m, view, { cursor = false } = {}) {
+export async function applyView(context, m, view, { cursor = false, desktop = false } = {}) {
   const target = view.mode === "all" ? "all" : view.activeId;
   const onPage = new Set(m.s.tabs.map((t) => t.id));
   // One tab: the cursor goes along with the change; with every tab it needs its own step.
   const here = cursor && target !== "all";
   let swap = null;
   if (target === "all" ? m.layout !== "all" || m.relayout || !m.order.every((e) => onPage.has(e.id)) : m.layout !== "single" || m.pageId !== target) {
-    swap = await render(context, m, target, here);
+    swap = await render(context, m, target, here, desktop);
   } else {
     // The right tab(s) are on the page already: only stored copies and the list to write.
     if (target === "all") await ensureDividers(context, m, m.order.length > 1);
@@ -431,7 +501,7 @@ export async function applyView(context, m, view, { cursor = false } = {}) {
 }
 
 /** Rebuilds the page: reads what is on it, stores it, and puts `target` ("all" or a tab id) there. */
-async function render(context, m, target, cursor) {
+async function render(context, m, target, cursor, desktop = false) {
   const body = context.document.body;
   const parts = context.document.customXmlParts;
   // 1. Read: the page (it is stored again, it may have changed) and the stored tabs needed.
@@ -439,7 +509,6 @@ async function render(context, m, target, cursor) {
   const before = m.layout === "single" ? m.pageId : null;
   if (m.layout === "single") {
     if (m.pageId) fromPage.set(m.pageId, body.getOoxml());
-    if (m.useParts) body.load("text");
   } else {
     for (const t of m.s.tabs) fromPage.set(t.id, t.cc.getRange("Whole").getOoxml());
   }
@@ -448,12 +517,16 @@ async function render(context, m, target, cursor) {
   const whole = m.layout !== "single" && m.s.tabs.length ? body.getOoxml() : null;
   const need = target === "all" ? m.order.map((e) => e.id) : [target];
   const fromStore = new Map();
+  const known = new Map();
   for (const id of need) {
     if (fromPage.has(id) || m.pending.has(id) || !m.store.has(id)) continue;
-    fromStore.set(id, parts.getItem(m.store.get(id)).getXml());
+    const c = storedCache.get(m.store.get(id));
+    if (c !== undefined) known.set(id, c);
+    else fromStore.set(id, parts.getItem(m.store.get(id)).getXml());
   }
   if (fromPage.size || fromStore.size) await context.sync();
-  const fromText = before && m.useParts ? body.text : null;
+  // Fingerprints of what goes off the page and what comes on (not Word's text of the page: slow on long pages).
+  const fromText = before && m.useParts && fromPage.has(before) ? textSignature(fromPage.get(before).value) : null;
   const content = new Map();
   const toStore = new Map(m.pending);
   for (const [id, r] of fromPage) {
@@ -462,7 +535,12 @@ async function render(context, m, target, cursor) {
     if (m.order.some((e) => e.id === id)) toStore.set(id, s);
   }
   for (const [id, s] of m.pending) if (!content.has(id)) content.set(id, s);
-  for (const [id, r] of fromStore) content.set(id, parseStore(r.value).stored);
+  for (const [id, s] of known) content.set(id, s);
+  for (const [id, r] of fromStore) {
+    const s = parseStore(r.value).stored;
+    storedCache.set(m.store.get(id), s);
+    content.set(id, s);
+  }
   const restore = new Map(content);
   if (whole) {
     // Content outside the markers goes with the tab before it, so nothing is lost.
@@ -487,15 +565,15 @@ async function render(context, m, target, cursor) {
       // tab goes into a new paragraph right after the one before it.
       else context.document.contentControls.getByTag(TAB_PREFIX + m.order[i - 1].id).getFirst().insertParagraph("", "After").insertOoxml(x, "Replace");
     });
+    if (desktop) settle(context.document, null);
     m.layout = "all";
     m.relayout = false;
     m.pageId = null;
   } else {
-    body.insertOoxml(forBody(content.get(target) || EMPTY), "Replace");
-    if (m.useParts) {
-      body.getRange("Start").insertBookmark(markerName(target));
-      body.load("text");
-    }
+    const stored = content.get(target) || EMPTY;
+    body.insertOoxml(forBody(stored), "Replace");
+    if (desktop) settle(context.document, stored);
+    if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
     m.pageId = target;
@@ -514,7 +592,9 @@ async function render(context, m, target, cursor) {
   m.marks = m.layout === "single" && m.useParts ? [markerName(target)] : [];
   m.s = target === "all" ? await readTabs(context) : { tabs: [], dividers: new Map(), order: [] };
   // What went off the page and what came on (Undo in Word can swap them back).
-  return before && m.layout === "single" && m.useParts ? { from: before, fromText, to: target, toText: body.text } : null;
+  if (!(before && m.layout === "single" && m.useParts)) return null;
+  m.pageText = textSignature(content.get(target) || EMPTY);
+  return { from: before, fromText, to: target, toText: m.pageText };
 }
 
 function wellFormed(xml) {
@@ -586,11 +666,216 @@ async function ensureDividers(context, m, wanted) {
   m.s = s;
 }
 
+// ---- the quick way: one round trip -----------------------------------------------------------
+// Every call to Word is a round trip, and Word answers slowly (100-200 ms) when
+// another call came just before. So while one tab shows, switching the page is a
+// single batch: it reads what is on the page and puts the next tab there, and
+// writes the (small) tab list. The stored copy of the tab that left is written
+// right after (saveModel), without anyone waiting for it. Until then that tab is
+// kept in memory (the caller keeps it until it is stored) and in Word's Undo.
+// The batch also reads what it needs to check that the page was what the model
+// says; if it wasn't (Undo in Word, not noticed yet), the page is put back as it
+// was and the caller takes the careful way (ensureModel + applyView).
+
+/** Can the quick way be used? One tab shows, and the model is the add-in's own. */
+export const canQuick = (m) => !!m && m.useParts && m.layout === "single" && !!m.pageId && !!m.indexId && !m.relayout;
+
+/**
+ * Was the page what the model says, judging by what the batch read?
+ * `r`: { tags: content control tags, parts: [{ id, ns }], marks: page marker names }.
+ * Undo in Word changes the page, never the parts, but the parts are checked too.
+ */
+export function pageMatches(m, r) {
+  const no = (why) => (note("quick: backed out, " + why), false);
+  if (r.tags.some((t) => (t || "").startsWith(TAB_PREFIX))) return no("tab markers on the page");
+  const marks = r.marks.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)).map((n) => n.toLowerCase());
+  if (marks.length > 1 || (marks.length === 1 && marks[0] !== markerName(m.pageId).toLowerCase()))
+    return no("the page is marked " + marks.join(",") + ", expected " + m.pageId);
+  let index = 0;
+  const present = new Set();
+  for (const p of r.parts) {
+    const ns = p.ns || "";
+    if (ns === INDEX_NS) {
+      if (p.id !== m.indexId) return no("the tab list changed");
+      index++;
+    } else if (ns === LEGACY_NS) return no("old stored copies");
+    else if (ns.startsWith(STORE_NS)) {
+      // Each stored copy is the one the model knows (or one it is about to drop).
+      if (m.store.get(ns.slice(STORE_NS.length)) !== p.id && !m.dropParts.includes(p.id)) return no("a stored copy changed");
+      present.add(p.id);
+    }
+  }
+  if (index !== 1) return no(index + " tab lists");
+  if (![...m.store.values()].every((pid) => present.has(pid))) return no("a stored copy is missing");
+  return true;
+}
+
+/**
+ * One round trip: puts `target` on the page (`content`: its stored content), or,
+ * with `content` null, keeps the page and only gives it `target`'s marker (a copy
+ * of the tab on the page). `check(reads)` says whether the page was what the
+ * model says; if not, the page is put back and this returns { ok: false }.
+ * Returns { ok, left: stored content of what was on the page, fromText, toText }
+ * (text fingerprints, see textSignature).
+ * The caller changes the model's tab list first (it is written with the page);
+ * the page itself (pageId, markers) changes in the model only when ok.
+ * `leaving`: the last known content of the tab on the page (its size decides
+ * whether the page is read and changed in one batch or two).
+ */
+export async function quickSwitch(context, m, target, content, { cursor = false, desktop = false, check = () => true, leaving = cachedStored(m, m.pageId) } = {}) {
+  const doc = context.document;
+  const body = doc.body;
+  // Reads first: they see the page as it was. Everything about the page (its
+  // markers, content controls, a fingerprint of its text) comes from its XML:
+  // asking Word for a long page's text or bookmarks takes it far longer.
+  const parts = doc.customXmlParts;
+  parts.load("items/id,items/namespaceUri");
+  const page = body.getOoxml();
+  let doneIndex = () => {};
+  const writePage = () => {
+    // The tab list goes with the page (it is small): it always knows the tab on the
+    // page. Big stored copies are written after (saveModel).
+    doneIndex = queueIndex(context, m, target);
+    for (const pid of m.dropParts) parts.getItem(pid).delete();
+    for (const n of m.marks) doc.deleteBookmark(n);
+    if (content !== null) {
+      body.clear();
+      // A cleared page is one empty Normal paragraph, the same as an empty tab
+      // (checked in Word), so an empty tab needs no insert.
+      if (content !== EMPTY) {
+        body.insertOoxml(forBody(content), "Replace");
+        if (desktop) settle(doc, content);
+      }
+    }
+    body.getRange("Start").insertBookmark(markerName(target));
+    if (cursor) body.getRange("Start").select();
+  };
+  // Reading a long page and inserting another in the same batch takes Word about
+  // twice as long as the two batches apart (measured: 1000 ms vs 450 ms for 120
+  // pages), so with a long page on either side the page is read first, then changed.
+  const split = content !== null && content !== EMPTY && (m.rawLong || isLong(leaving) || isLong(content));
+  if (!split) writePage();
+  let failed = null;
+  try {
+    await context.sync();
+  } catch (e) {
+    failed = e;
+  }
+  let reads = null;
+  try {
+    const onPage = pageMarks(page.value);
+    reads = {
+      tags: onPage.tags,
+      parts: parts.items.map((p) => ({ id: p.id, ns: p.namespaceUri })),
+      marks: onPage.markers,
+      text: textSignature(page.value),
+      raw: page.value,
+    };
+  } catch (e) {
+    // A read failed, so nothing after it ran: the page is as it was.
+    throw failed || e;
+  }
+  const ok = !failed && pageMatches(m, reads) && check(reads);
+  if (split) {
+    if (failed) throw failed; // only reads ran: nothing changed
+    if (!ok) return { ok: false };
+    writePage();
+    try {
+      await context.sync();
+    } catch (e) {
+      failed = e;
+    }
+  }
+  if (failed || !ok) {
+    // The page goes back as it was. If Word fails at that too, try again: the
+    // page's content is only in this batch's read now (and in Word's Undo).
+    for (let i = 0; ; i++) {
+      try {
+        await putPageBack(context, reads, target, content !== null);
+        break;
+      } catch (e) {
+        if (i >= 4) throw e;
+        await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+      }
+    }
+    if (failed) throw failed;
+    return { ok: false };
+  }
+  doneIndex();
+  if (reads.raw.length > LONG) m.rawLong = true;
+  for (const pid of m.dropParts) storedCache.delete(pid);
+  m.dropParts = [];
+  m.marks = [markerName(target)];
+  m.pageMarked = true;
+  m.pageId = target;
+  m.pageText = content === null ? reads.text : textSignature(content);
+  return { ok: true, left: toStored(reads.raw), fromText: reads.text, toText: m.pageText };
+}
+
+// A page this long (its package, in characters; about 50 pages of text) is read
+// and changed in two batches. Unknown counts as long.
+const LONG = 200000;
+const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
+
+// Right after a tab goes onto the page, in the same batch (while its loading
+// spinner shows), so that scrolling it doesn't stutter (WordApiDesktop 1.4):
+// - Word treats inserted text as new and proofreads all of it on its main thread
+//   (measured: 87% of it busy for seconds on a 19-page tab). The tab was proofread
+//   before, so it is marked as checked; what you type after is checked as usual.
+// - Word lays out pages only as you scroll to them, a stall at each one. A tab of
+//   up to about 120 pages is laid out at once (30-300 ms); a longer one isn't, so
+//   a huge tab never holds up the switch.
+const LAYOUT_MAX = 1200000;
+function settle(doc, stored) {
+  doc.isSpellingChecked = true;
+  doc.isGrammarChecked = true;
+  if (stored && stored !== EMPTY && stored.length <= LAYOUT_MAX) doc.repaginate();
+}
+
+// The page as the quick batch found it (its content and its markers).
+async function putPageBack(context, reads, target, replaced) {
+  const body = context.document.body;
+  context.document.deleteBookmark(markerName(target));
+  if (replaced) {
+    body.clear();
+    body.insertOoxml(reads.raw, "Replace");
+  }
+  for (const n of reads.marks) if (n.toLowerCase().startsWith(MARKER_PREFIX)) body.getRange("Start").insertBookmark(n);
+  await context.sync();
+}
+
+/** True when the model still has stored copies, drops, or tab-list updates to write to Word. */
+export const needsSave = (m) =>
+  !!m && m.useParts && (m.pending.size > 0 || m.dropParts.length > 0 || indexXml(m.order, 0, shownNow(m), m.gone) !== m.indexText);
+
+/** Writes what the model still has to write: stored copies (m.pending), parts to drop, the tab list. */
+export async function saveModel(context, m) {
+  if (!needsSave(m)) return;
+  const doneStore = queueStore(context, m, m.pending);
+  const doneIndex = queueIndex(context, m);
+  await context.sync();
+  doneStore();
+  doneIndex();
+}
+
+/** Are all stored copies known (no need to ask Word for them)? */
+export const allCached = (m) => [...m.store.values()].every((pid) => storedCache.has(pid));
+
+/** Reads the stored copies not known yet, so tabs can go onto the page in one round trip. */
+export async function prefetchStored(context, m) {
+  const reads = [];
+  for (const pid of m.store.values()) if (!storedCache.has(pid)) reads.push([pid, context.document.customXmlParts.getItem(pid).getXml()]);
+  if (!reads.length) return;
+  await context.sync();
+  for (const [pid, r] of reads) storedCache.set(pid, parseStore(r.value).stored);
+}
+
 // ---- tab actions --------------------------------------------------------------------------------
 // Each changes the model; applyView then puts the right tab(s) on the page.
 
 /** Adds an empty tab at the end of the list. */
 export async function addTab(context, m, name, id = newId()) {
+  if (m.order.some((e) => e.id === id)) return id; // already there (a quick add that was backed out)
   m.order.push({ id, name });
   m.pending.set(id, EMPTY);
   if (m.layout === "all") {
@@ -633,8 +918,9 @@ export async function duplicateTab(context, m, id, name, nid = newId()) {
     if (r) await context.sync();
     stored = !r ? EMPTY : t || m.pageId === id ? toStored(r.value) : parseStore(r.value).stored;
   }
-  m.order.splice(m.order.indexOf(e) + 1, 0, { id: nid, name });
-  m.pending.set(nid, stored);
+  // Already listed (a quick duplicate that was backed out): it just gets its content.
+  if (!m.order.some((x) => x.id === nid)) m.order.splice(m.order.indexOf(e) + 1, 0, { id: nid, name });
+  if (!m.store.has(nid)) m.pending.set(nid, stored);
   return nid;
 }
 
@@ -644,6 +930,7 @@ export async function deleteTab(context, m, id) {
   const e = m.order.find((x) => x.id === id);
   if (!e) return;
   m.order.splice(m.order.indexOf(e), 1);
+  m.gone = [id, ...m.gone.filter((x) => x !== id)].slice(0, GONE_MAX);
   m.pending.delete(id);
   if (m.store.has(id)) {
     m.dropParts.push(m.store.get(id));
@@ -705,19 +992,40 @@ export async function tabAtSelection(context) {
 
 /**
  * A quick look at the page while one tab shows (after the user typed or clicked):
- * { marks: page bookmarks, wrapped: tab ids in markers on the page, text }.
+ * { marks: page bookmarks, wrapped: tab ids in markers on the page, text: fingerprint or null }.
+ * It runs while the user reads, scrolls and types, so it asks Word for as little as
+ * it can: the bookmarks at the start of the page (where the marker is) and the
+ * first content control. More only when those look unusual: every bookmark, and,
+ * with `deep` (after the user did something), the whole page for a fingerprint
+ * of its text (reading a long page takes Word a while).
  */
-export async function peek(context) {
+export async function peek(context, { deep = false } = {}) {
   const body = context.document.body;
-  const marks = body.getRange("Whole").getBookmarks(true, true);
-  const ccs = body.contentControls;
-  ccs.load("items/tag");
-  body.load("text");
+  let marks = body.getRange("Start").getBookmarks(true, true);
+  const firstCc = body.contentControls.getFirstOrNullObject();
+  firstCc.load("tag");
   await context.sync();
-  return {
-    text: body.text,
-    marks: marks.value.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX)),
-    wrapped: ccs.items.map((c) => c.tag || "").filter((t) => t.startsWith(TAB_PREFIX)).map((t) => t.slice(TAB_PREFIX.length)),
-  };
+  const ours = (names) => names.filter((n) => n.toLowerCase().startsWith(MARKER_PREFIX));
+  // Tab markers on the page (every tab back on the page after Undo): they come first.
+  let wrapped = [];
+  const firstTag = firstCc.isNullObject ? "" : firstCc.tag || "";
+  if (firstTag.startsWith(TAB_PREFIX) || firstTag.startsWith(DIV_PREFIX)) {
+    const ccs = body.contentControls;
+    ccs.load("items/tag");
+    await context.sync();
+    wrapped = ccs.items.map((c) => c.tag || "").filter((t) => t.startsWith(TAB_PREFIX)).map((t) => t.slice(TAB_PREFIX.length));
+  }
+  let text = null;
+  if (!ours(marks.value).length) {
+    marks = body.getRange("Whole").getBookmarks(true, true);
+    await context.sync();
+    // Only read the full page XML when no marker exists anywhere on the page
+    // (a moved marker still identifies the tab without paying for getOoxml()).
+    if (!ours(marks.value).length && deep) {
+      const raw = body.getOoxml();
+      await context.sync();
+      text = textSignature(raw.value);
+    }
+  }
+  return { text, marks: ours(marks.value), wrapped };
 }
-
