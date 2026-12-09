@@ -90,6 +90,7 @@ export function toBase64(bytes) {
 }
 
 export function createWordBackend() {
+  W.setLog((line) => devlog(line));
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
@@ -137,6 +138,8 @@ export function createWordBackend() {
     const at = m.order.findIndex((e) => e.id === d.id);
     if (at >= 0) m.order.splice(at, 1);
     m.order.splice(Math.min(d.index, m.order.length), 0, { id: d.id, name: d.name });
+    m.gone = m.gone.filter((x) => x !== d.id);
+    devlog("undo: deleted tab " + d.id + " is back on the page");
     m.pageId = d.id;
     m.pageMarked = marked(m.marks, d.id);
     deleted = deleted.filter((x) => x !== d);
@@ -152,12 +155,11 @@ export function createWordBackend() {
     return null;
   };
   const resolve = (m) => {
-    // A tab found on the page that the stored list didn't have yet: the session knows its name.
-    for (const e of m.order) if (e.found) e.name = (tabs.find((t) => t.id === e.id) || e).name;
     if (m.layout !== "single" || !canHide) return;
     const u = undone(m.marks, m.pageText, m.pageId);
     if (!u) return;
     if (u.swap) {
+      devlog("undo: the page is " + u.swap.from + " again (by its text)");
       swaps.pop();
       const d = deleted.find((x) => x.id === u.swap.from);
       if (m.order.some((e) => e.id === u.swap.from)) {
@@ -268,8 +270,11 @@ export function createWordBackend() {
    * A change while one tab shows, the quick way if it can be (one round trip, or
    * none), else the careful way (`fn`).
    * `plan(m)` returns null (use the careful way), { apply } (only the model changes;
-   * Word is written after), or { target, content, apply } (a tab goes onto the page:
-   * `content`, or null to keep the page; `apply(m, left)` changes the model after).
+   * Word is written after), or { target, content, apply, after } (a tab goes onto
+   * the page: `content`, or null to keep the page). `apply(m)` changes the tab
+   * list before the round trip (it is written with the page); `after(m, left)`
+   * runs once the page changed. If the quick way backs out, the model is dropped
+   * and the careful way starts from the document (which may have the new list).
    */
   const quickOr = (name, plan, fn) =>
     span(name, async () => {
@@ -284,22 +289,22 @@ export function createWordBackend() {
       }
       if (p) {
         const from = m.pageId;
-        let r;
-        try {
-          r = await span("word", () =>
-            Word.run((c) =>
-              W.quickSwitch(c, m, p.target, p.content, {
-                cursor: true,
-                check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
-              })
-            )
-          );
-        } catch (e) {
-          live = null; // the page was put back; the next change takes a fresh look
-          throw e;
-        }
+        const leaving = W.cachedStored(m, from);
+        p.apply(m);
+        live = null; // until the page changed as planned
+        // (If this throws, the page was put back and the next change takes a fresh look.)
+        const r = await span("word", () =>
+          Word.run((c) =>
+            W.quickSwitch(c, m, p.target, p.content, {
+              cursor: true,
+              leaving,
+              check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
+            })
+          )
+        );
         if (r.ok) {
-          p.apply(m, r.left);
+          live = m;
+          p.after?.(m, r.left);
           // The tab that left is stored after, unless it didn't change (Word's
           // own ids aside: they are new after every round trip).
           if (m.order.some((e) => e.id === from) && !sameStored(r.left, W.cachedStored(m, from))) {
@@ -313,7 +318,6 @@ export function createWordBackend() {
           persist();
           return snapshot();
         }
-        live = null;
       }
       return careful(fn);
     });
@@ -367,10 +371,8 @@ export function createWordBackend() {
             : {
                 target: id,
                 content: W.EMPTY,
-                apply: (m) => {
-                  m.order.push({ id, name });
-                  m.pending.set(id, W.EMPTY);
-                },
+                apply: (m) => m.order.push({ id, name }),
+                after: (m) => m.pending.set(id, W.EMPTY),
               },
         async (c, m) => {
           view.activeId = await span("addTab", () => W.addTab(c, m, name, id));
@@ -392,14 +394,11 @@ export function createWordBackend() {
         (m) => {
           const at = m.order.findIndex((e) => e.id === id);
           if (at < 0 || m.order.some((e) => e.id === copyId)) return null;
-          const insert = (m, content) => {
-            m.order.splice(at + 1, 0, { id: copyId, name });
-            m.pending.set(copyId, content);
-          };
+          const insert = (m) => m.order.splice(at + 1, 0, { id: copyId, name });
           // A copy of the tab on the page: the page stays, it just becomes the copy.
-          if (id === m.pageId) return { target: copyId, content: null, apply: (m, left) => insert(m, left) };
+          if (id === m.pageId) return { target: copyId, content: null, apply: insert, after: (m, left) => m.pending.set(copyId, left) };
           const content = known(m, id);
-          return content === undefined ? null : { target: copyId, content, apply: (m) => insert(m, content) };
+          return content === undefined ? null : { target: copyId, content, apply: insert, after: (m) => m.pending.set(copyId, content) };
         },
         async (c, m) => {
           const nid = await W.duplicateTab(c, m, id, name, copyId);
@@ -413,15 +412,15 @@ export function createWordBackend() {
         (m) => {
           const idx = m.order.findIndex((t) => t.id === id);
           if (idx < 0 || m.order.length <= 1) return null;
-          const drop = (m) => {
-            deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
-            W.deleteTab(null, m, id);
-          };
-          if (id !== m.pageId) return { apply: drop };
+          const name = m.order[idx].name;
+          // Remembered once the page changed (before, the Undo check would take its marker for Undo).
+          const remember = () => (deleted = [{ id, name, index: idx }, ...deleted.filter((d) => d.id !== id).slice(0, 9)]);
+          const drop = (m) => W.deleteTab(null, m, id);
+          if (id !== m.pageId) return { apply: (m) => (remember(), drop(m)) };
           const rest = m.order.filter((t) => t.id !== id);
           const next = rest[Math.min(idx, rest.length - 1)].id;
           const content = known(m, next);
-          return content === undefined ? null : { target: next, content, apply: drop };
+          return content === undefined ? null : { target: next, content, apply: drop, after: remember };
         },
         async (c, m) => {
           const idx = m.order.findIndex((t) => t.id === id);
@@ -430,7 +429,7 @@ export function createWordBackend() {
             const rest = m.order.filter((t) => t.id !== id);
             view.activeId = rest[Math.min(idx, rest.length - 1)].id;
           }
-          deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.slice(0, 9)];
+          deleted = [{ id, name: m.order[idx].name, index: idx }, ...deleted.filter((d) => d.id !== id).slice(0, 9)];
           await W.deleteTab(c, m, id);
           await apply(c, m, { cursor: true });
         }

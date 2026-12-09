@@ -38,7 +38,8 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
     settings: new Map(Object.entries(settings)),
     selection: null,
     syncs: 0,
-    // (action name) -> true to make that action fail, like Word stopping halfway.
+    // (action name, detail) -> true to make that action fail, like Word stopping halfway.
+    // detail: the XML of a custom XML part being added.
     failOn: null,
   };
 
@@ -53,7 +54,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
     constructor() {
       this.queue = [];
       const ctx = this;
-      const act = (name, fn) => ctx.queue.push({ name, fn });
+      const act = (name, fn, detail) => ctx.queue.push({ name, fn, detail });
       const result = (name, fn) => {
         const r = {};
         act(name, () => (r.value = fn()));
@@ -120,16 +121,20 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
       const parts = {
         load() {
           act("CustomXmlPartCollection.load", () => {
-            parts.items = [...state.parts].map(([id, xml]) => ({ id, namespaceUri: (/xmlns="([^"]*)"/.exec(xml) || [])[1] || "" }));
+            parts.items = [...state.parts].map(([id, xml]) => Object.assign(part(id), { namespaceUri: (/xmlns="([^"]*)"/.exec(xml) || [])[1] || "" }));
           });
           return parts;
         },
         add(xml) {
           const p = part(null);
-          act("CustomXmlPartCollection.add", () => {
-            p.id = `{part-${nextId++}}`;
-            state.parts.set(p.id, xml);
-          });
+          act(
+            "CustomXmlPartCollection.add",
+            () => {
+              p.id = `{part-${nextId++}}`;
+              state.parts.set(p.id, xml);
+            },
+            xml
+          );
           return p;
         },
         getItem: (id) => part(id),
@@ -147,7 +152,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
       this.queue = [];
       await new Promise((r) => setTimeout(r, 0)); // Word answers later
       for (const a of q) {
-        if (state.failOn?.(a.name)) {
+        if (state.failOn?.(a.name, a.detail)) {
           throw Object.assign(new Error(`fake Word: ${a.name} failed`), { code: "GeneralException" });
         }
         a.fn();
@@ -196,10 +201,10 @@ export class MiniDOMParser {
     const el = (a, text = "") => ({ getAttribute: (n) => (a.has(n) ? a.get(n) : null), hasAttribute: (n) => a.has(n), textContent: text });
     const rootAttrs = attrs(root[2]);
     const inner = root[3] ? "" : xml.slice(root[0].length, xml.lastIndexOf("</"));
-    const children = [...inner.matchAll(/<t\b([^>]*?)\/>/g)].map((m) => el(attrs(m[1])));
+    const children = (name) => [...inner.matchAll(new RegExp(`<${name}\\b([^>]*?)\\/>`, "g"))].map((m) => el(attrs(m[1])));
     return {
       documentElement: el(rootAttrs, unesc(inner)),
-      getElementsByTagNameNS: (_ns, name) => (name === "t" ? children : []),
+      getElementsByTagNameNS: (_ns, name) => (name === "t" || name === "d" ? children(name) : []),
       getElementsByTagName: () => [],
     };
   }

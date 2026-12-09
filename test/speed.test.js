@@ -167,9 +167,9 @@ test("the panel stops before storing: opening it again finds the new tab and kee
   const { fake, api, first } = await setup();
   await api.select(first); // nothing to do
   await api.idle();
-  // Every write after the switch fails (the panel or Word went away).
-  let n = 0;
-  fake.state.failOn = (name) => name === "CustomXmlPartCollection.add" && ++n > 0;
+  // Storing the copies after the switch fails (the panel or Word went away).
+  const storing = (name, xml) => name === "CustomXmlPartCollection.add" && xml.includes(STORE_NS);
+  fake.state.failOn = storing;
   await api.add("Tab 2", "t2");
   await api.idle();
   fake.state.failOn = null;
@@ -191,7 +191,7 @@ test("a failed write is retried with the next change", async () => {
   typeInPage(fake, "beta edits");
   const errors = [];
   api.onLaterError((e) => errors.push(e));
-  fake.state.failOn = (name) => name === "CustomXmlPartCollection.add";
+  fake.state.failOn = (name, xml) => name === "CustomXmlPartCollection.add" && xml.includes(STORE_NS);
   await api.select(first); // the page switches; storing Tab 2 fails
   await api.idle();
   assert.equal(errors.length, 1, "the panel is told, so it can say so");
@@ -283,4 +283,44 @@ test("an unchanged tab is not stored again, though Word renewed its paragraph id
   assert.ok(sameStored(a, b));
   assert.ok(!sameStored(a, b.replace("<w:t>x</w:t>", "<w:t>y</w:t>")));
   assert.ok(!sameStored(a, b.replace("<w:p ", "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr></w:p><w:p ")));
+});
+
+test("no ghost tabs: a deleted tab's stored copy that comes back (AutoSave merge) is dropped, not a tab again", async () => {
+  const { fake, api, first } = await setup();
+  await api.add("Tab 2", "t2");
+  await api.add("Tab 3", "t3");
+  await api.idle();
+  await api.select(first);
+  await api.idle();
+  const t2 = [...fake.state.parts].find(([, x]) => x.includes(`xmlns="${STORE_NS}t2"`));
+  await api.remove("t2");
+  await api.idle();
+  assert.equal(stored(fake, "t2"), null);
+  // An older version of the file brings the deleted tab's stored copy back.
+  fake.state.parts.set(t2[0], t2[1]);
+  const again = createWordBackend();
+  const snap = await again.load();
+  await again.idle();
+  assert.deepEqual(snap.tabs.map((t) => t.name), ["Tab 1", "Tab 3"], "Tab 2 stays deleted");
+  assert.equal(stored(fake, "t2"), null, "its copy is dropped");
+});
+
+test("no ghost tabs: a marker of an unknown tab on the page (pasted from elsewhere) makes no tab", async () => {
+  const { fake, api, first } = await setup();
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  await api.select(first);
+  await api.idle();
+  // Select all in Tab 1 and paste a page copied from another document (with its marker).
+  fake.state.content = `<w:bookmarkStart w:id="903" w:name="_wta_zzzother"/><w:bookmarkEnd w:id="903"/>` + para("pasted page");
+  const again = createWordBackend();
+  const snap = await again.load();
+  await again.idle();
+  assert.deepEqual(snap.tabs.map((t) => t.name), ["Tab 1", "Tab 2"]);
+  assert.equal(snap.activeId, first, "the page is still Tab 1 (with the pasted text)");
+  await again.select("t2");
+  await again.idle();
+  await again.select(first);
+  await again.idle();
+  assert.equal(fake.text(), "pasted page");
 });

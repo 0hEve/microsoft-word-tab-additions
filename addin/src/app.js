@@ -7,13 +7,16 @@ const ICONS = {
   dots: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.5" cy="8" r="1.1"/></svg>',
   doc: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 1.75h4.75l2.75 2.75v9.75h-7.5z" /><path d="M9.25 1.75V4.5H12" /><path d="M6.25 8h3.5M6.25 10.5h3.5" /></svg>',
   check: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" /></svg>',
+  wait: '<svg viewBox="0 0 16 16" aria-hidden="true" class="spin"><circle cx="8" cy="8" r="5.25" opacity="0.25" /><path d="M8 2.75a5.25 5.25 0 0 1 5.25 5.25" /></svg>',
 };
 
 import { devlog } from "./devlog.js";
 import { mark } from "./perf.js";
 
 export function startApp(api, { root = document.getElementById("app"), platform = "" } = {}) {
-  const state = { tabs: [], activeId: null, mode: "single", canHide: api.canHide, renamingId: null };
+  // pendingId: the tab you clicked (or added) while Word is still putting it on the
+  // page. It shows as loading; it becomes the active tab once Word shows it.
+  const state = { tabs: [], activeId: null, pendingId: null, mode: "single", canHide: api.canHide, renamingId: null };
   let queue = Promise.resolve();
   let openMenu = null;
 
@@ -34,8 +37,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
   // ---- running work one step at a time -------------------------------------------------
   // `undo` puts the panel back if the work fails (for changes the panel shows right away).
   // `silent`: a background check; failures are not shown (the next one tries again).
-  function run(work, { quiet = false, silent = false, undo = null } = {}) {
-    const label = (work.toString().match(/api\.(\w+)/) || [])[1] || "work";
+  function run(work, { quiet = false, silent = false, undo = null, label = (work.toString().match(/api\.(\w+)/) || [])[1] || "work" } = {}) {
     queue = queue.then(async () => {
       let t;
       if (!quiet) t = setTimeout(() => (progress.hidden = false), 150);
@@ -89,14 +91,16 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     list.innerHTML = "";
     for (const t of state.tabs) {
       const li = document.createElement("li");
-      li.className = "tab" + (t.id === state.activeId ? " active" : "");
+      const pending = t.id === state.pendingId;
+      li.className = "tab" + (t.id === state.activeId ? " active" : "") + (pending ? " pending" : "");
+      if (pending) li.setAttribute("aria-busy", "true");
       li.dataset.id = t.id;
       li.tabIndex = 0;
       li.setAttribute("role", "option");
       li.setAttribute("aria-selected", String(t.id === state.activeId));
       const renaming = state.renamingId === t.id;
       li.innerHTML = `
-        <span class="tab-icon">${ICONS.doc}</span>
+        <span class="tab-icon">${pending ? ICONS.wait : ICONS.doc}</span>
         ${renaming ? `<input class="rename" maxlength="80" aria-label="Tab name">` : `<span class="tab-name"></span>`}
         <button class="icon-btn tab-more" title="Tab options" aria-label="Tab options">${ICONS.dots}</button>`;
       if (renaming) {
@@ -128,20 +132,25 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     }
   }
 
-  // Shows a change in the list right away, while Word catches up; undone if Word fails.
-  function optimistic(change, work, opts = {}) {
+  // Shows a change in the list right away, while Word catches up; undone if Word
+  // fails. `pending`: the tab Word is putting on the page; it shows as loading, and
+  // becomes the active tab only when Word shows it (the panel never runs ahead of the page).
+  function optimistic(change, work, { pending = null, ...opts } = {}) {
     const before = { tabs: state.tabs.map((t) => ({ ...t })), activeId: state.activeId };
     change();
+    state.pendingId = pending;
     render();
-    return run(work, { ...opts, undo: () => Object.assign(state, before) });
+    const done = () => {
+      if (state.pendingId === pending) state.pendingId = null;
+    };
+    const label = (work.toString().match(/api\.(\w+)/) || [])[1];
+    return run(() => Promise.resolve(work()).finally(done), { ...opts, label, undo: () => Object.assign(state, before) });
   }
 
   const actions = {
     select: (id) => {
       if (id === state.activeId && state.mode === "single") return;
-      state.activeId = id;
-      render();
-      return run(() => api.select(id), { quiet: true });
+      return optimistic(() => {}, () => api.select(id), { pending: id, quiet: true });
     },
     // Word moves the keyboard to the new tab, ready for typing. Rename it any time
     // with a double-click (Word doesn't let the panel keep the keyboard here).
@@ -151,9 +160,9 @@ export function startApp(api, { root = document.getElementById("app"), platform 
       return optimistic(
         () => {
           state.tabs = [...state.tabs, { id, name }];
-          state.activeId = id;
         },
-        () => api.add(name, id)
+        () => api.add(name, id),
+        { pending: id }
       );
     },
     rename: (id) => {
@@ -180,24 +189,27 @@ export function startApp(api, { root = document.getElementById("app"), platform 
         () => {
           const at = state.tabs.indexOf(t);
           state.tabs = [...state.tabs.slice(0, at + 1), { id: copyId, name }, ...state.tabs.slice(at + 1)];
-          state.activeId = copyId;
         },
-        () => api.duplicate(id, name, copyId)
+        () => api.duplicate(id, name, copyId),
+        { pending: copyId }
       );
     },
     remove: (id) => {
       const t = state.tabs.find((x) => x.id === id);
       if (state.tabs.length <= 1) return toast("A document needs at least one tab.");
-      confirmBox(`Delete “${t.name}”?`, "Delete", () =>
-        optimistic(
+      confirmBox(`Delete “${t.name}”?`, "Delete", () => {
+        const idx = state.tabs.indexOf(t);
+        const rest = state.tabs.filter((x) => x.id !== id);
+        // Deleting the tab you are in: the tab next to it comes on the page.
+        const next = state.activeId === id ? (rest[Math.min(idx, rest.length - 1)] || rest[0]).id : null;
+        return optimistic(
           () => {
-            const idx = state.tabs.indexOf(t);
-            state.tabs = state.tabs.filter((x) => x.id !== id);
-            if (state.activeId === id) state.activeId = (state.tabs[Math.min(idx, state.tabs.length - 1)] || state.tabs[0]).id;
+            state.tabs = rest;
           },
-          () => api.remove(id)
-        )
-      );
+          () => api.remove(id),
+          { pending: next }
+        );
+      });
     },
     move: (id, toIndex) => {
       const from = state.tabs.findIndex((t) => t.id === id);
