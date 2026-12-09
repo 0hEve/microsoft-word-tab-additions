@@ -39,6 +39,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
     selection: null,
     syncs: 0,
     settingsSaves: 0,
+    repaginates: 0,
     spellingChecked: true,
     grammarChecked: true,
     // (action name, detail) -> true to make that action fail, like Word stopping halfway.
@@ -160,6 +161,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
         body,
         customXmlParts: parts,
         deleteBookmark: (name) => act("Document.deleteBookmark", () => removeBookmark(name)),
+        repaginate: () => act("Document.repaginate", () => state.repaginates++),
         set isSpellingChecked(v) {
           act("Document.isSpellingChecked", () => (state.spellingChecked = v));
         },

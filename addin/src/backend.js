@@ -94,8 +94,8 @@ export function createWordBackend() {
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
-  // Word for Mac/Windows (WordApiDesktop 1.4): a tab put on the page can be marked
-  // as already proofread (see markProofread in word.js).
+  // Word for Mac/Windows (WordApiDesktop 1.4): a tab put on the page is marked as
+  // already proofread and laid out at once (see settle in word.js).
   const desktop = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
   const isMac = Office.context.platform === Office.PlatformType.Mac;
   const view = {

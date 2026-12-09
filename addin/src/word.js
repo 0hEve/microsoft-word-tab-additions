@@ -565,13 +565,14 @@ async function render(context, m, target, cursor, desktop = false) {
       // tab goes into a new paragraph right after the one before it.
       else context.document.contentControls.getByTag(TAB_PREFIX + m.order[i - 1].id).getFirst().insertParagraph("", "After").insertOoxml(x, "Replace");
     });
-    if (desktop) markProofread(context.document);
+    if (desktop) settle(context.document, null);
     m.layout = "all";
     m.relayout = false;
     m.pageId = null;
   } else {
-    body.insertOoxml(forBody(content.get(target) || EMPTY), "Replace");
-    if (desktop) markProofread(context.document);
+    const stored = content.get(target) || EMPTY;
+    body.insertOoxml(forBody(stored), "Replace");
+    if (desktop) settle(context.document, stored);
     if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
@@ -743,7 +744,7 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
       // (checked in Word), so an empty tab needs no insert.
       if (content !== EMPTY) {
         body.insertOoxml(forBody(content), "Replace");
-        if (desktop) markProofread(doc);
+        if (desktop) settle(doc, content);
       }
     }
     body.getRange("Start").insertBookmark(markerName(target));
@@ -816,14 +817,19 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
 const LONG = 200000;
 const isLong = (stored) => stored === undefined || stored === null || stored.length > LONG;
 
-// Word treats text inserted on the page as new and proofreads all of it on its
-// main thread, which made scrolling and typing stutter for seconds (measured: 87%
-// of it busy on a 19-page tab). The tab was proofread before, so right after it
-// goes onto the page (same batch) it is marked as checked; what you type after is
-// checked as usual. (WordApiDesktop 1.4.)
-function markProofread(doc) {
+// Right after a tab goes onto the page, in the same batch (while its loading
+// spinner shows), so that scrolling it doesn't stutter (WordApiDesktop 1.4):
+// - Word treats inserted text as new and proofreads all of it on its main thread
+//   (measured: 87% of it busy for seconds on a 19-page tab). The tab was proofread
+//   before, so it is marked as checked; what you type after is checked as usual.
+// - Word lays out pages only as you scroll to them, a stall at each one. A tab of
+//   up to about 120 pages is laid out at once (30-300 ms); a longer one isn't, so
+//   a huge tab never holds up the switch.
+const LAYOUT_MAX = 1200000;
+function settle(doc, stored) {
   doc.isSpellingChecked = true;
   doc.isGrammarChecked = true;
+  if (stored && stored !== EMPTY && stored.length <= LAYOUT_MAX) doc.repaginate();
 }
 
 // The page as the quick batch found it (its content and its markers).
