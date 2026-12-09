@@ -471,14 +471,14 @@ function queueStore(context, m, contents /* Map id -> stored */) {
  * Puts the right tab(s) on the page: one tab (mode "single") or every tab (mode
  * "all"). With `cursor`, the cursor goes to the start of the active tab.
  */
-export async function applyView(context, m, view, { cursor = false } = {}) {
+export async function applyView(context, m, view, { cursor = false, repaginate = false } = {}) {
   const target = view.mode === "all" ? "all" : view.activeId;
   const onPage = new Set(m.s.tabs.map((t) => t.id));
   // One tab: the cursor goes along with the change; with every tab it needs its own step.
   const here = cursor && target !== "all";
   let swap = null;
   if (target === "all" ? m.layout !== "all" || m.relayout || !m.order.every((e) => onPage.has(e.id)) : m.layout !== "single" || m.pageId !== target) {
-    swap = await render(context, m, target, here);
+    swap = await render(context, m, target, here, repaginate);
   } else {
     // The right tab(s) are on the page already: only stored copies and the list to write.
     if (target === "all") await ensureDividers(context, m, m.order.length > 1);
@@ -501,7 +501,7 @@ export async function applyView(context, m, view, { cursor = false } = {}) {
 }
 
 /** Rebuilds the page: reads what is on it, stores it, and puts `target` ("all" or a tab id) there. */
-async function render(context, m, target, cursor) {
+async function render(context, m, target, cursor, repaginate = false) {
   const body = context.document.body;
   const parts = context.document.customXmlParts;
   // 1. Read: the page (it is stored again, it may have changed) and the stored tabs needed.
@@ -569,7 +569,9 @@ async function render(context, m, target, cursor) {
     m.relayout = false;
     m.pageId = null;
   } else {
-    body.insertOoxml(forBody(content.get(target) || EMPTY), "Replace");
+    const bodyContent = content.get(target) || EMPTY;
+    body.insertOoxml(forBody(bodyContent), "Replace");
+    if (repaginate && bodyContent !== EMPTY && typeof context.document.repaginate === "function") context.document.repaginate();
     if (m.useParts) body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();
     m.layout = "single";
@@ -719,7 +721,7 @@ export function pageMatches(m, r) {
  * `leaving`: the last known content of the tab on the page (its size decides
  * whether the page is read and changed in one batch or two).
  */
-export async function quickSwitch(context, m, target, content, { cursor = false, check = () => true, leaving = cachedStored(m, m.pageId) } = {}) {
+export async function quickSwitch(context, m, target, content, { cursor = false, repaginate = false, check = () => true, leaving = cachedStored(m, m.pageId) } = {}) {
   const doc = context.document;
   const body = doc.body;
   // Reads first: they see the page as it was. Everything about the page (its
@@ -739,7 +741,12 @@ export async function quickSwitch(context, m, target, content, { cursor = false,
       body.clear();
       // A cleared page is one empty Normal paragraph, the same as an empty tab
       // (checked in Word), so an empty tab needs no insert.
-      if (content !== EMPTY) body.insertOoxml(forBody(content), "Replace");
+      if (content !== EMPTY) {
+        body.insertOoxml(forBody(content), "Replace");
+        // Lay out every page while the tab's loading indicator is still showing,
+        // instead of letting Word paginate lazily page by page as the user scrolls.
+        if (repaginate && typeof doc.repaginate === "function") doc.repaginate();
+      }
     }
     body.getRange("Start").insertBookmark(markerName(target));
     if (cursor) body.getRange("Start").select();

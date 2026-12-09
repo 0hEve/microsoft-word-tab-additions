@@ -94,6 +94,7 @@ export function createWordBackend() {
   // Showing one tab keeps the other tabs in custom XML parts (WordApi 1.4).
   const canHide = Office.context.requirements.isSetSupported("WordApi", "1.4");
   const canOpenNew = Office.context.requirements.isSetSupported("WordApi", "1.3");
+  const canRepaginate = Office.context.requirements.isSetSupported("WordApiDesktop", "1.4");
   const isMac = Office.context.platform === Office.PlatformType.Mac;
   const view = {
     mode: canHide ? setting(SETTINGS_MODE) || "single" : "all",
@@ -122,22 +123,23 @@ export function createWordBackend() {
   let onLaterError = null;
 
   // Remember what is already saved in document settings so opening an unchanged
-  // document does not mark it dirty (which triggers an unnecessary AutoSave upload).
-  // When settings do change, write them right away (coalesced, non-blocking) so
-  // they share the tab switch's AutoSave instead of firing a second one mid-scroll.
-  const settingsKey = () => JSON.stringify([view.activeId, view.mode, tabs, true]);
+  // document or merely switching tabs (activeId is already written to the index
+  // custom XML part in the same batch as the page) does not call settings.saveAsync(),
+  // which pauses Word's main thread (~100 ms) and triggers an extra AutoSave upload.
+  const settingsKey = () => JSON.stringify([view.mode, tabs, true]);
   let lastPersisted = JSON.stringify([
-    setting(SETTINGS_ACTIVE) || null,
     setting(SETTINGS_MODE) || null,
     setting(SETTINGS_TABS) || null,
     setting("Office.AutoShowTaskpaneWithDocument") === true,
   ]);
+  let lastActivePersisted = setting(SETTINGS_ACTIVE) || null;
   let persisting = null;
   let persistAgain = false;
-  function persistNow() {
+  function persistNow(forceActive = false) {
     const key = settingsKey();
-    if (key === lastPersisted) return Promise.resolve();
+    if (key === lastPersisted && (!forceActive || view.activeId === lastActivePersisted)) return Promise.resolve();
     lastPersisted = key;
+    lastActivePersisted = view.activeId;
     setting(SETTINGS_ACTIVE, view.activeId);
     setting(SETTINGS_MODE, view.mode);
     // The tab list, so the panel can show it right away next time (see cached()).
@@ -146,13 +148,13 @@ export function createWordBackend() {
     setting("Office.AutoShowTaskpaneWithDocument", true);
     return saveSettings();
   }
-  const persist = () => {
-    if (settingsKey() === lastPersisted) return;
+  const persist = (forceActive = false) => {
+    if (settingsKey() === lastPersisted && (!forceActive || view.activeId === lastActivePersisted)) return;
     if (persisting) {
       persistAgain = true;
       return;
     }
-    persisting = persistNow().finally(() => {
+    persisting = persistNow(forceActive).finally(() => {
       persisting = null;
       if (persistAgain) {
         persistAgain = false;
@@ -212,7 +214,7 @@ export function createWordBackend() {
     span("applyView", async () => {
       const beforeLayout = m.layout;
       const beforePage = m.pageId;
-      const swap = await W.applyView(c, m, view, opts);
+      const swap = await W.applyView(c, m, view, { repaginate: canRepaginate, ...opts });
       if (swap || m.layout !== beforeLayout || m.pageId !== beforePage) canUndoSwitch = true;
       if (swap) swaps = [...swaps.slice(-19), swap];
     });
@@ -342,6 +344,7 @@ export function createWordBackend() {
           Word.run((c) =>
             W.quickSwitch(c, m, p.target, p.content, {
               cursor: true,
+              repaginate: canRepaginate,
               leaving,
               check: (x) => !undone(x.marks.filter((n) => n.toLowerCase().startsWith("_wta_")), x.text, from),
             })
@@ -375,8 +378,10 @@ export function createWordBackend() {
     canHide,
     newId: W.newId,
     _getFile: getFile,
-    /** Whether background polling has anything to look for (mode "all" or an undoable page change). */
+    /** Whether background polling has anything to look for when returning to the panel. */
     needsPoll: () => view.mode === "all" || !canHide || canUndoSwitch,
+    /** Only follow cursor movement in Word while every tab sits on the page ("all" mode). */
+    needsSelectionPoll: () => view.mode === "all" || !canHide,
     /** Resolves when everything started so far is done, including the work left for after. */
     idle: () => chain,
     /** The tab list saved with the document last time, to draw before Word answers. */
@@ -498,7 +503,7 @@ export function createWordBackend() {
       }),
     /** Panel closed: put every tab on the page, so that is what Word saves. Not remembered as a setting. */
     async revealAll() {
-      persist();
+      persist(true);
       if (!canHide) return null;
       await Word.run(async (c) => {
         const m = await model(c);

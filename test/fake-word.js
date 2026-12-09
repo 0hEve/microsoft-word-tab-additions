@@ -39,6 +39,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
     selection: null,
     syncs: 0,
     settingsSaves: 0,
+    repaginates: 0,
     // (action name, detail) -> true to make that action fail, like Word stopping halfway.
     // detail: the XML of a custom XML part being added.
     failOn: null,
@@ -156,6 +157,7 @@ export function createFakeWord({ content = "<w:p/>", settings = {} } = {}) {
         body,
         customXmlParts: parts,
         deleteBookmark: (name) => act("Document.deleteBookmark", () => removeBookmark(name)),
+        repaginate: () => act("Document.repaginate", () => state.repaginates++),
       };
     }
     async sync() {

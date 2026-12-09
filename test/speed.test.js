@@ -397,3 +397,19 @@ test("bloated stored tabs with embedded fonts are automatically slimmed once on 
   const [thirdPartId] = [...fake.state.parts].find(([, x]) => x.includes(`xmlns="${STORE_NS}${first}"`));
   assert.equal(thirdPartId, newPartId, "already-slim part is not rewritten again");
 });
+
+test("switching tabs pre-paginates in the same batch, skips settings.saveAsync(), and keeps selection polling off", async () => {
+  const { fake, api, first, counted } = await setup(["Alpha text"]);
+  await api.add("Tab 2", "t2");
+  await api.idle();
+  await new Promise((r) => setTimeout(r, 20));
+  const repagsBefore = fake.state.repaginates;
+  const savesBefore = fake.state.settingsSaves;
+
+  const c = await counted(() => api.select(first));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(c.blocking, 1, "still one round trip with repaginate()");
+  assert.equal(fake.state.repaginates, repagsBefore + 1, "non-empty tab is pre-paginated inside the switch batch");
+  assert.equal(fake.state.settingsSaves, savesBefore, "switching tabs does not call settings.saveAsync()");
+  assert.equal(api.needsSelectionPoll(), false, "no selection-change polling in single-tab mode");
+});

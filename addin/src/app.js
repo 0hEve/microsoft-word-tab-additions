@@ -441,10 +441,9 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     actions.move(d.id, to);
   });
 
-  // After the user types or clicks in Word (once they pause): notice Undo bringing
-  // back another tab, and follow the cursor in "Show all tabs". This only reads;
-  // it never moves the cursor or the selection. No periodic timer runs while you
-  // read or scroll — every call into Word competes with Word drawing the page.
+  // Follow cursor movement in "Show all tabs", and check for Undo when the pointer
+  // returns to the panel. In single-tab mode, never call into Word on selection
+  // changes or timers while you read, scroll, click, or type.
   let pollTimer;
   let pollAt = 0;
   const poll = (deep) => {
@@ -454,7 +453,7 @@ export function startApp(api, { root = document.getElementById("app"), platform 
     run(() => api.poll({ deep }), { quiet: true, silent: true, label: "poll" });
   };
   api.onSelectionChanged?.(() => {
-    if (api.needsPoll && !api.needsPoll()) return;
+    if (api.needsSelectionPoll ? !api.needsSelectionPoll() : api.needsPoll && !api.needsPoll()) return;
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => poll(true), 1000);
   });
